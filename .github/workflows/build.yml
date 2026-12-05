@@ -56,7 +56,7 @@ jobs:
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           Write-Output "版本号: $version"
           New-Item -ItemType Directory -Force -Path obj, dist | Out-Null
-          candle -arch x64 -codepage:65001 "-dVersion=$version" installer\tuguan.wxs -o obj\
+          candle -arch x64 "-dVersion=$version" installer\tuguan.wxs -o obj\
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           light -codepage:65001 -o dist\tuguan-desktop.msi obj\tuguan.wixobj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -6,8 +6,8 @@
   自己写反而更可控，也不会被模板版本牵着走。
 
   构建（在仓库根目录，先执行 cargo build 的 release 构建）：
-    candle -arch x64 -codepage:65001 -dVersion=0.1.0 installer\tuguan.wxs -o obj\
-    light  -codepage:65001 -o tuguan-desktop.msi obj\tuguan.wixobj
+    candle -arch x64 -dVersion=0.1.0 installer\tuguan.wxs -o obj\
+    light  -codepage:65001 -o dist\tuguan-desktop.msi obj\tuguan.wixobj
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product
@@ -78,7 +78,7 @@
       </Component>
     </DirectoryRef>
 
-    <Feature Id="Main" Title="图管" Level="1" AllowAbsent="no">
+    <Feature Id="Main" Title="图管" Level="1">
       <ComponentRef Id="MainExecutable" />
       <ComponentRef Id="InstallFolderCleanup" />
     </Feature>
