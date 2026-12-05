@@ -70,7 +70,8 @@
 ├── local-key.bin        # 可选：DPAPI 包裹的 DEK（本机免密）
 ├── metadata.json        # 图库元数据（整体加密，锁定后连文件名都读不到）
 ├── images/<id>.img      # 原图密文
-└── thumbs/<id>.jpg      # 缩略图密文（内容为 JPEG）
+├── thumbs/<id>.jpg      # 缩略图密文（内容为 JPEG）
+└── logs/tuguan.log      # 运行日志（超过 1 MiB 滚成 tuguan.log.1）
 ```
 
 ## 构建与运行
@@ -80,6 +81,8 @@ cargo run --release --bin tuguan
 ```
 
 需要 Rust 1.80+。Windows 上推荐 MSVC 工具链；GNU 工具链也能编译（需要完整的 mingw-w64，`dlltool`/`as`/`ld` 缺一不可）。
+
+程序链接成 Windows GUI 子系统（`main.rs` 顶部的 `#![cfg_attr(windows, windows_subsystem = "windows")]`），**双击 exe 不会弹出控制台黑窗口**。所以日志不走屏幕：从终端启动时同时输出到 `stderr`，另外始终追加到 `%APPDATA%/TuGuan/logs/tuguan.log`（默认只记 warn 及以上，不含图片内容和文件名）。想看详细过程就 `RUST_LOG=tuguan=info` 再启动（只放行图管自己的日志，第三方图形栈的 Vulkan 噪音默认已静音）；崩溃会弹一个原生提示框并指向这个日志文件。
 
 跑测试（加密往返、导入读回、密文校验、锁定再解锁、DPAPI 封装、节流曲线、图标档位与缩放）：
 

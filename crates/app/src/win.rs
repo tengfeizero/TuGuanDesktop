@@ -11,8 +11,26 @@ pub mod tray;
 #[cfg(windows)]
 mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
+        MessageBoxW, SetWindowDisplayAffinity, MB_ICONERROR, MB_OK, WDA_EXCLUDEFROMCAPTURE,
+        WDA_MONITOR,
     };
+
+    /// 弹一个原生消息框。
+    ///
+    /// 程序是 GUI 子系统的，双击启动时没有控制台，`stderr` 写下去等于丢进黑洞：
+    /// 崩溃或启动失败必须能让人看见，否则就是窗口一闪、什么都没留下。
+    pub fn message_box(title: &str, text: &str) {
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let (t, b) = (wide(title), wide(text));
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                b.as_ptr(),
+                t.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
 
     /// 让窗口从截屏 / 录屏 / 屏幕共享里消失（画面变成一块黑）。
     ///
@@ -38,9 +56,11 @@ mod imp {
     pub fn exclude_from_capture(_hwnd: isize) -> bool {
         false
     }
+
+    pub fn message_box(_title: &str, _text: &str) {}
 }
 
-pub use imp::exclude_from_capture;
+pub use imp::{exclude_from_capture, message_box};
 
 /// 从 eframe 的窗口句柄里取出 Win32 `HWND`（Windows 上 `hwnd` 本来就是 `isize`）。
 pub fn hwnd_of(frame: &eframe::Frame) -> Option<isize> {

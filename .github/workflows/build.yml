@@ -27,6 +27,19 @@ jobs:
       - name: Build release
         run: cargo build --release --bin tuguan
 
+      # 一旦有人删掉 main.rs 顶部的 windows_subsystem 属性，exe 会退回 console
+      # 子系统，双击就弹黑窗口——这个回归肉眼很难在 CI 里发现，直接读 PE 头卡住。
+      - name: Check subsystem is GUI
+        shell: pwsh
+        run: |
+          $bytes = [IO.File]::ReadAllBytes("target/release/tuguan.exe")
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          $sub = [BitConverter]::ToUInt16($bytes, $pe + 24 + 68)
+          if ($sub -ne 2) {
+            throw "PE subsystem = $sub，应为 2（GUI）。双击会弹出控制台黑窗口。"
+          }
+          "PE subsystem = 2 (Windows GUI)：启动不会分配控制台"
+
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
