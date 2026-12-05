@@ -31,8 +31,9 @@
     <MajorUpgrade DowngradeErrorMessage="已安装更新版本的图管，请先卸载。" />
     <MediaTemplate EmbedCab="yes" />
 
-    <Icon Id="TuGuanIcon" SourceFile="installer\tuguan.ico" />
-    <Property Id="ARPPRODUCTICON" Value="TuGuanIcon" />
+    <!-- Id 必须带 .exe 后缀：ICE50 要求快捷方式图标的扩展名与 KeyPath 文件一致 -->
+    <Icon Id="tuguan.exe" SourceFile="installer\tuguan.ico" />
+    <Property Id="ARPPRODUCTICON" Value="tuguan.exe" />
     <Property Id="ARPHELPLINK" Value="https://github.com/tengfeizero/TuGuanDesktop" />
     <Property Id="ARPNOREPAIR" Value="1" />
 
@@ -54,14 +55,14 @@
                     Name="图管"
                     Description="信封加密的私密相册"
                     WorkingDirectory="INSTALLFOLDER"
-                    Icon="TuGuanIcon"
+                    Icon="tuguan.exe"
                     Advertise="yes" />
           <Shortcut Id="DesktopShortcut"
                     Directory="DesktopFolder"
                     Name="图管"
                     Description="信封加密的私密相册"
                     WorkingDirectory="INSTALLFOLDER"
-                    Icon="TuGuanIcon"
+                    Icon="tuguan.exe"
                     Advertise="yes" />
         </File>
       </Component>
