@@ -1,0 +1,35 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test -p tg_core
+
+      - name: Build release
+        run: cargo build --release --bin tuguan
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: tuguan-desktop-windows
+          path: target/release/tuguan.exe
+          if-no-files-found: error

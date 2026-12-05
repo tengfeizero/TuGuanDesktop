@@ -1,0 +1,19 @@
+[package]
+name = "tuguan_desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "图管桌面端：信封加密的私密相册"
+
+[[bin]]
+name = "tuguan"
+path = "src/main.rs"
+
+[dependencies]
+tg_core = { path = "../core" }
+eframe = "0.38"
+egui = "0.38"
+rfd = "0.18"
+log = "0.4"
+env_logger = "0.11"

@@ -1,0 +1,53 @@
+//! 后台任务：解密与解码都在工作线程做，主线程只负责上传纹理和画界面。
+
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use tg_core::{Decoded, ImportOutcome, ImageMeta, Repository};
+
+pub enum Job {
+    /// 缩略图解码完成
+    Thumb { id: String, decoded: Decoded },
+    /// 缩略图解码失败，别卡在「待解码」集合里
+    ThumbFailed(String),
+    /// 全图解码完成（查看器）
+    Full { id: String, decoded: Decoded },
+    /// 导入进度
+    Progress {
+        done: usize,
+        total: usize,
+        meta: Option<ImageMeta>,
+    },
+    /// 导入结束
+    Imported(ImportOutcome),
+    /// 解锁成功，附带图库列表
+    Unlocked(Vec<ImageMeta>),
+    /// 首次初始化完成：把建好的（已解锁）仓库交回主线程
+    Ready(Arc<Mutex<Repository>>, Vec<ImageMeta>),
+    /// 列表发生了变化（删除、改名后）
+    Refreshed(Vec<ImageMeta>),
+    /// 任何后台动作的失败信息
+    Failed(String),
+    /// 一条普通提示（例如「已导出」）
+    Notice(String),
+}
+
+pub type JobSender = Sender<Job>;
+
+/// 起一个工作线程跑完就退出。结束时 `request_repaint`，让结果立刻上屏。
+pub fn spawn<F>(ctx: egui::Context, f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("tuguan-io".into())
+        .spawn(move || {
+            f();
+            ctx.request_repaint();
+        })
+        .ok();
+}
+
+/// 让仓库的 `list()` 变成可跨线程传递的快照。
+pub fn snapshot(repo: &Repository) -> Vec<ImageMeta> {
+    repo.list().to_vec()
+}
