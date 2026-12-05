@@ -92,7 +92,28 @@
 cargo run --release --bin tuguan
 ```
 
-需要 Rust 1.80+。Windows 上推荐 MSVC 工具链；GNU 工具链也能编译（需要完整的 mingw-w64，`dlltool`/`as`/`ld` 缺一不可）。
+需要 Rust 1.80+。Windows 上推荐 MSVC 工具链（CI 走这条）；GNU 工具链也能编译，但要额外满足一个条件，见下。
+
+#### 用 GNU 工具链编译时
+
+`rustup show` 显示 `x86_64-pc-windows-gnu` 时，`cargo build --release` 可能报：
+
+```text
+error: error calling dlltool 'dlltool.exe': program not found
+error: could not compile `windows-threading` / `windows-result` / `getrandom`
+```
+
+`windows-*` 系列 crate 用 `raw-dylib` 链接系统 DLL，rustc 需要 `dlltool.exe` **在 PATH 上**才能生成导入库。rustup 自带的那份藏在 `<toolchain>/lib/rustlib/<target>/bin/self-contained/`，它只是个包装器，直接调会在 `CreateProcess` 处失败。
+
+装一份 mingw-w64（WinLibs / MSYS2 都行），把它的 `bin` 目录加进 PATH 即可：
+
+```powershell
+$env:Path = "C:\path\to\mingw64\bin;$env:Path"   # 当前会话
+cargo build --release --bin tuguan
+```
+
+改了用户级 PATH 后要**新开终端**才生效（环境变量是进程启动时的快照，旧会话不会自动更新）。同一份代码 GNU 产物约 15 MB、MSVC 约 7.5 MB，差别是静态链进来的运行库，功能一致。
+
 
 程序链接成 Windows GUI 子系统（`main.rs` 顶部的 `#![cfg_attr(windows, windows_subsystem = "windows")]`），**双击 exe 不会弹出控制台黑窗口**。所以日志不走屏幕：从终端启动时同时输出到 `stderr`，另外始终追加到 `%APPDATA%/TuGuan/logs/tuguan.log`（默认只记 warn 及以上，不含图片内容和文件名）。想看详细过程就 `RUST_LOG=tuguan=info` 再启动（只放行图管自己的日志，第三方图形栈的 Vulkan 噪音默认已静音）；崩溃会弹一个原生提示框并指向这个日志文件。
 
