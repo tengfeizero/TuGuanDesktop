@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "图管桌面端加密内核：信封加密、密钥库、加密仓库"
 
 [dependencies]

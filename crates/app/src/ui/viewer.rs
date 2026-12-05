@@ -435,7 +435,9 @@ fn chrome(v: &mut Viewer, ui: &mut egui::Ui, rect: Rect, now: f64) -> bool {
     let hint_age = now - v.opened_at;
     if hint_age < 5.0 {
         let alpha = ((5.0 - hint_age) / 1.0).clamp(0.0, 1.0);
-        painter.text(
+        // 底部提示要用整屏的 painter，顶部那个被裁到 46px 了
+        let full = ui.painter_at(rect);
+        full.text(
             Pos2::new(rect.center().x, rect.bottom() - 24.0),
             egui::Align2::CENTER_CENTER,
             "滚轮缩放 · 拖动平移 · 双击 1:1 · ← → 切换 · Esc 关闭",

@@ -156,7 +156,10 @@ impl Vault {
     }
 
     pub fn dek(&self) -> Result<&[u8; KEY_LEN]> {
-        self.dek.as_ref().map(|d| d.as_ref()).ok_or(Error::Locked)
+        match &self.dek {
+            Some(d) => Ok(&**d),
+            None => Err(Error::Locked),
+        }
     }
 
     /// 改密码：验证旧密码 → 用新 salt 重新派生 KEK → 只重新包裹 DEK。

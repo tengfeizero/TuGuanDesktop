@@ -193,13 +193,15 @@ impl Repository {
                     self.metas.insert(0, meta.clone());
                     on_progress(i + 1, total, Some(&meta));
                 }
-                Err(e) => out.failed.push((
-                    path.file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                    e.to_string(),
-                ));
-                on_progress(i + 1, total, None);
+                Err(e) => {
+                    out.failed.push((
+                        path.file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                        e.to_string(),
+                    ));
+                    on_progress(i + 1, total, None);
+                }
             }
         }
 
