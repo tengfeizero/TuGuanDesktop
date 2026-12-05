@@ -75,14 +75,15 @@ impl Viewer {
             return (self.meta_w, self.meta_h);
         }
         if let Some(t) = &self.preview {
-            let s = t.size_vec2();
+            let s = t.resolution_vec2();
             return (s.x as u32, s.y as u32);
         }
         (0, 0)
     }
 }
 
-pub fn show(app: &mut App, ctx: &egui::Context) {
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
     let ids: Vec<String> = app.metas.iter().map(|m| m.id.clone()).collect();
     let mut close = false;
     let mut switch: Option<String> = None;
@@ -113,13 +114,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         v.frame += 1;
         v.uploaded = 0;
 
-        egui::CentralPanel::default()
+        egui::CentralPanel::no_frame()
             .frame(
                 egui::Frame::new()
                     .fill(Color32::BLACK)
                     .inner_margin(egui::Margin::same(0)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 let rect = ui.available_rect_before_wrap();
                 let resp = ui.allocate_rect(rect, Sense::click_and_drag());
                 let painter = ui.painter_at(rect);

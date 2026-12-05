@@ -3,10 +3,12 @@ use crate::theme;
 use crate::ui::widgets;
 use eframe::egui;
 
-pub fn show(app: &mut App, ctx: &egui::Context) {
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(theme::BG))
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
+            let mut submit = false;
+
             ui.vertical_centered(|ui| {
                 ui.add_space(76.0);
                 ui.label(
@@ -23,7 +25,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 );
                 ui.add_space(26.0);
 
-                let mut submit = false;
                 egui::Frame::new()
                     .fill(theme::CARD)
                     .corner_radius(egui::CornerRadius::same(12))
@@ -60,14 +61,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         } else {
                             "创建图库"
                         };
-                        if ui
+                        let clicked = ui
                             .add_enabled(
                                 !app.busy,
                                 theme::primary_button(label).min_size(egui::vec2(330.0, 40.0)),
                             )
-                            .clicked()
-                            || (enter && !app.busy)
-                        {
+                            .clicked();
+                        if (clicked || enter) && !app.busy {
                             submit = true;
                         }
                     });
@@ -99,8 +99,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 fn submit_form(app: &mut App) {
     let pw1 = app.pw1.clone();
     let pw2 = app.pw2.clone();
-    let len = pw1.chars().count();
-    if len < 8 {
+    if pw1.chars().count() < 8 {
         app.auth_error = Some("主密码至少 8 位".into());
         return;
     }

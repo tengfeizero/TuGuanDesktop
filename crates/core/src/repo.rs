@@ -365,7 +365,9 @@ mod tests {
         fs::write(&src, sample_png()).unwrap();
 
         let mut repo = Repository::init(&root, "password123").unwrap();
-        let outcome = repo.import(&[src.clone()], |_, _, _| {}).unwrap();
+        let outcome = repo
+            .import(std::slice::from_ref(&src), |_, _, _| {})
+            .unwrap();
         assert_eq!(outcome.imported, 1);
         assert_eq!(outcome.deleted, 1);
         assert!(!src.exists(), "原文件应被删除");

@@ -20,7 +20,7 @@ pub fn field(
         .show(ui, |ui| {
             ui.set_width(inner_w);
             let edit = egui::TextEdit::singleline(value)
-                .frame(false)
+                .frame(egui::Frame::NONE)
                 .password(password)
                 .hint_text(hint)
                 .id_salt(salt)

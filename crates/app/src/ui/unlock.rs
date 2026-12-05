@@ -3,10 +3,12 @@ use crate::theme;
 use crate::ui::widgets;
 use eframe::egui;
 
-pub fn show(app: &mut App, ctx: &egui::Context) {
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(theme::BG))
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
+            let mut submit = false;
+
             ui.vertical_centered(|ui| {
                 ui.add_space(110.0);
                 ui.label(
@@ -23,33 +25,24 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 );
                 ui.add_space(24.0);
 
-                let mut submit = false;
                 egui::Frame::new()
                     .fill(theme::CARD)
                     .corner_radius(egui::CornerRadius::same(12))
                     .inner_margin(egui::Margin::same(20))
                     .show(ui, |ui| {
                         ui.set_width(300.0);
-                        let r = widgets::field(
-                            ui,
-                            300.0,
-                            &mut app.pw,
-                            "主密码",
-                            "unlock-pw",
-                            true,
-                        );
+                        let r = widgets::field(ui, 300.0, &mut app.pw, "主密码", "unlock-pw", true);
                         ui.add_space(14.0);
+
                         let label = if app.busy { "解锁中…" } else { "解锁" };
-                        if ui
+                        let clicked = ui
                             .add_enabled(
                                 !app.busy,
                                 theme::primary_button(label).min_size(egui::vec2(300.0, 40.0)),
                             )
-                            .clicked()
-                            || (r.has_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                && !app.busy)
-                        {
+                            .clicked();
+                        let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (clicked || enter) && !app.busy {
                             submit = true;
                         }
                     });

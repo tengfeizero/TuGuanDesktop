@@ -253,7 +253,7 @@ impl App {
         self.import_progress = Some((0, paths.len()));
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
-        jobs::spawn(ctx, move || {
+        jobs::spawn(ctx.clone(), move || {
             let mut guard = match repo.lock() {
                 Ok(g) => g,
                 Err(_) => return,
@@ -410,9 +410,9 @@ impl App {
                     self.notify(outcome.summary());
                 }
                 Job::Refreshed(metas) => {
-                    let alive: HashSet<&str> = metas.iter().map(|m| m.id.as_str()).collect();
+                    let alive: HashSet<String> = metas.iter().map(|m| m.id.clone()).collect();
                     self.metas = metas;
-                    self.thumbs.retain(|id, _| alive.contains(id.as_str()));
+                    self.thumbs.retain(|id, _| alive.contains(id));
                 }
                 Job::Unlocked(metas) => {
                     self.busy = false;
@@ -479,23 +479,24 @@ fn upload_texture(ctx: &egui::Context, key: &str, dec: &Decoded) -> Option<egui:
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         self.drain();
-        self.check_auto_lock(ctx);
+        self.check_auto_lock(&ctx);
 
         match self.screen {
-            Screen::Setup => ui::setup::show(self, ctx),
-            Screen::Unlock => ui::unlock::show(self, ctx),
+            Screen::Setup => ui::setup::show(self, ui),
+            Screen::Unlock => ui::unlock::show(self, ui),
             Screen::Gallery => {
                 if self.viewer.is_some() {
-                    ui::viewer::show(self, ctx);
+                    ui::viewer::show(self, ui);
                 } else {
-                    ui::gallery::show(self, ctx);
+                    ui::gallery::show(self, ui);
                 }
             }
         }
 
-        self.toast_ui(ctx);
+        self.toast_ui(&ctx);
     }
 }
 
@@ -510,7 +511,7 @@ impl App {
         }
         let remaining = 4.0 - at.elapsed().as_secs_f32();
         let alpha = (remaining / 0.6).clamp(0.0, 1.0);
-        egui::Area::new(egui::Id::new("toast"))
+        egui::Area::new(egui::Id::unique("toast"))
             .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -28.0])
             .interactable(false)
             .show(ctx, |ui| {

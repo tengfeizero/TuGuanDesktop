@@ -4,22 +4,23 @@ use eframe::egui;
 use egui::{Color32, Pos2, Rect, RichText, Vec2};
 use tg_core::ImageMeta;
 
-pub fn show(app: &mut App, ctx: &egui::Context) {
-    top_bar(app, ctx);
-    progress_panel(app, ctx);
-    central(app, ctx);
-    dialogs(app, ctx);
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    top_bar(app, ui);
+    progress_panel(app, ui);
+    central(app, ui);
+    dialogs(app, &ctx);
 }
 
-fn top_bar(app: &mut App, ctx: &egui::Context) {
-    egui::TopBottomPanel::top("gallery-top")
-        .exact_height(56.0)
+fn top_bar(app: &mut App, ui: &mut egui::Ui) {
+    egui::Panel::top("gallery-top")
+        .exact_size(56.0)
         .frame(
             egui::Frame::new()
                 .fill(theme::CARD)
                 .inner_margin(egui::Margin::symmetric(18, 0)),
         )
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.label(
                     egui::RichText::new("图管")
@@ -53,17 +54,17 @@ fn top_bar(app: &mut App, ctx: &egui::Context) {
         });
 }
 
-fn progress_panel(app: &mut App, ctx: &egui::Context) {
+fn progress_panel(app: &mut App, ui: &mut egui::Ui) {
     let Some((done, total)) = app.import_progress else {
         return;
     };
-    egui::TopBottomPanel::bottom("import-progress")
+    egui::Panel::bottom("import-progress")
         .frame(
             egui::Frame::new()
                 .fill(theme::CARD)
                 .inner_margin(egui::Margin::symmetric(18, 10)),
         )
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             let frac = if total == 0 {
                 0.0
             } else {
@@ -77,14 +78,14 @@ fn progress_panel(app: &mut App, ctx: &egui::Context) {
         });
 }
 
-fn central(app: &mut App, ctx: &egui::Context) {
+fn central(app: &mut App, ui: &mut egui::Ui) {
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
                 .fill(theme::BG)
                 .inner_margin(egui::Margin::symmetric(18, 16)),
         )
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             if app.metas.is_empty() {
                 empty_state(app, ui);
                 return;
@@ -94,8 +95,8 @@ fn central(app: &mut App, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     let gap = 16.0;
                     let card_w = 172.0;
-                    let cols = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize)
-                        .max(1);
+                    let cols =
+                        (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
                     let count = app.metas.len();
                     let mut start = 0;
                     while start < count {
@@ -115,16 +116,19 @@ fn central(app: &mut App, ctx: &egui::Context) {
 
 fn card(app: &mut App, ui: &mut egui::Ui, meta: &ImageMeta, w: f32) {
     let thumb_h = (w * 0.78).round();
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(w, thumb_h + 44.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, thumb_h + 44.0), egui::Sense::click());
     let painter = ui.painter_at(rect);
     let img_rect = Rect::from_min_size(rect.min, Vec2::new(w, thumb_h));
 
-    painter.rect_filled(img_rect, egui::CornerRadius::ZERO, Color32::from_rgb(0xE2, 0xE2, 0xE2));
+    painter.rect_filled(
+        img_rect,
+        egui::CornerRadius::ZERO,
+        Color32::from_rgb(0xE2, 0xE2, 0xE2),
+    );
 
     match app.thumbs.get(&meta.id) {
         Some(tex) => {
-            let uv = cover_uv(tex.size_vec2(), img_rect.size());
+            let uv = cover_uv(tex.resolution_vec2(), img_rect.size());
             painter.image(tex.id(), img_rect, uv, Color32::WHITE);
         }
         None => {
@@ -159,13 +163,9 @@ fn card(app: &mut App, ui: &mut egui::Ui, meta: &ImageMeta, w: f32) {
     );
     ui.put(
         sub_rect,
-        egui::Label::new(
-            RichText::new(meta.subtitle())
-                .size(11.5)
-                .color(theme::TEXT3),
-        )
-        .truncate()
-        .selectable(false),
+        egui::Label::new(RichText::new(meta.subtitle()).size(11.5).color(theme::TEXT3))
+            .truncate()
+            .selectable(false),
     );
 
     if resp.clicked() {
@@ -305,7 +305,9 @@ fn delete_dialog(app: &mut App, ctx: &egui::Context) {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let btn = egui::Button::new(
-                        egui::RichText::new("删除").color(Color32::WHITE).size(14.5),
+                        egui::RichText::new("删除")
+                            .color(Color32::WHITE)
+                            .size(14.5),
                     )
                     .fill(theme::DANGER)
                     .corner_radius(egui::CornerRadius::same(8));

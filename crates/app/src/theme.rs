@@ -11,7 +11,6 @@ pub const TEXT: Color32 = Color32::from_rgb(0x1A, 0x1A, 0x1A);
 pub const TEXT2: Color32 = Color32::from_rgb(0x88, 0x88, 0x88);
 pub const TEXT3: Color32 = Color32::from_rgb(0xB2, 0xB2, 0xB2);
 pub const GREEN: Color32 = Color32::from_rgb(0x07, 0xC1, 0x60);
-pub const GREEN_DARK: Color32 = Color32::from_rgb(0x06, 0xAE, 0x56);
 pub const LINE: Color32 = Color32::from_rgb(0xE5, 0xE5, 0xE5);
 pub const FIELD: Color32 = Color32::from_rgb(0xF7, 0xF7, 0xF7);
 pub const DANGER: Color32 = Color32::from_rgb(0xE6, 0x43, 0x40);
@@ -69,7 +68,7 @@ fn install_fonts(ctx: &egui::Context) {
 }
 
 fn install_style(ctx: &egui::Context) {
-    ctx.style_mut(|style| {
+    ctx.all_styles_mut(|style| {
         style.text_styles.insert(
             TextStyle::Heading,
             FontId::new(19.0, FontFamily::Proportional),
