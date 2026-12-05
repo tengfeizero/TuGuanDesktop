@@ -51,71 +51,76 @@ pub fn hwnd_of(frame: &eframe::Frame) -> Option<isize> {
     }
 }
 
-/// 程序图标（RGBA，`size × size`）：绿底圆角方块 + 白色钥匙孔。
+/// 图标各档位：`(边长, PNG 字节)`，按边长升序。
 ///
-/// 自己画而不是塞一张 PNG，是为了让托盘、任务栏、安装包（`installer/tuguan.ico`
-/// 用同一套几何生成）看起来是同一个东西，也省掉一个图标解码依赖。
-pub fn icon_rgba(size: u32) -> Vec<u8> {
-    let n = size as f32;
-    let mut out = Vec::with_capacity((size * size * 4) as usize);
-    let radius = n * 0.22;
-    let cx = n * 0.5;
-    let head_cy = n * 0.36;
-    let head_r = n * 0.15;
-    let stem_top = head_cy + head_r * 0.55;
-    let stem_bot = n * 0.72;
-    let (w_top, w_bot) = (n * 0.055, n * 0.115);
+/// 素材和移动端 `ic_launcher` 同源——同一张 `ic_launcher_foreground.png` 叠在
+/// `#000000` 背景上，只是补了启动器会裁出来的圆角。这些 PNG 由
+/// `installer/make-icons.py` 预渲染，不是运行时缩放：16/24/32 这类极小尺寸必须
+/// 单独提亮 + 锐化，否则花瓣暗部会和黑底糊成一团。`installer/tuguan.ico` 用同
+/// 一套参数生成，所以标题栏、托盘、任务栏、安装包长得一样。
+const ICON_TIERS: &[(u32, &[u8])] = &[
+    (16, include_bytes!("../assets/icon-16.png")),
+    (24, include_bytes!("../assets/icon-24.png")),
+    (32, include_bytes!("../assets/icon-32.png")),
+    (48, include_bytes!("../assets/icon-48.png")),
+    (64, include_bytes!("../assets/icon-64.png")),
+    (128, include_bytes!("../assets/icon-128.png")),
+];
 
-    for y in 0..size {
-        for x in 0..size {
-            // 2x2 超采样，把圆角和钥匙孔的边缘磨平
-            let mut body: f32 = 0.0;
-            let mut key: f32 = 0.0;
-            for sy in 0..2 {
-                for sx in 0..2 {
-                    let px = x as f32 + 0.25 + sx as f32 * 0.5;
-                    let py = y as f32 + 0.25 + sy as f32 * 0.5;
-                    if in_round_rect(px, py, n, radius) {
-                        body += 1.0;
+/// 程序图标（RGBA，`size × size`）：移动端那朵玫瑰。
+///
+/// 取不小于 `size` 的最小档位，再用面积平均缩到目标尺寸；比最大档还大时从 128
+/// 放大（这里只会用来喂窗口/托盘图标，实际用不到 128 以上）。
+pub fn icon_rgba(size: u32) -> Vec<u8> {
+    let (tier, bytes) = ICON_TIERS
+        .iter()
+        .find(|(s, _)| *s >= size)
+        .unwrap_or(&ICON_TIERS[ICON_TIERS.len() - 1]);
+    match image::load_from_memory_with_format(bytes, image::ImageFormat::Png) {
+        Ok(img) => {
+            let rgba = img.into_rgba8();
+            resample(rgba.as_raw(), rgba.width(), size)
+        }
+        // 图标是编译期嵌进去的，解码失败只可能是打包出了错；别让整个窗口起不来。
+        Err(e) => {
+            log::error!("图标解码失败（档位 {tier}px）：{e}");
+            vec![0u8; (size * size * 4) as usize]
+        }
+    }
+}
+
+/// 把 `from × from` 的 RGBA 缩到 `to × to`（面积平均；放大时退化为最近邻）。
+fn resample(src: &[u8], from: u32, to: u32) -> Vec<u8> {
+    if from == to {
+        return src.to_vec();
+    }
+    let mut out = vec![0u8; (to * to * 4) as usize];
+    let ratio = from as f32 / to as f32;
+    for y in 0..to {
+        let y0 = (y as f32 * ratio) as u32;
+        let y1 = (((y + 1) as f32 * ratio).ceil() as u32).clamp(y0 + 1, from);
+        for x in 0..to {
+            let x0 = (x as f32 * ratio) as u32;
+            let x1 = (((x + 1) as f32 * ratio).ceil() as u32).clamp(x0 + 1, from);
+            let mut acc = [0u32; 4];
+            // x1/y1 用 clamp 保证至少覆盖一个源像素，所以 n 恒 ≥ 1
+            let mut n = 0u32;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let i = ((sy * from + sx) * 4) as usize;
+                    for c in 0..4 {
+                        acc[c] += src[i + c] as u32;
                     }
-                    let dx = px - cx;
-                    let dy = py - head_cy;
-                    let mut inside = dx * dx + dy * dy <= head_r * head_r;
-                    if !inside && py >= stem_top && py <= stem_bot {
-                        // 钥匙孔下半段：上窄下宽的小梯形
-                        let t = (py - stem_top) / (stem_bot - stem_top).max(1e-6);
-                        inside = dx.abs() <= w_top + (w_bot - w_top) * t;
-                    }
-                    if inside {
-                        key += 1.0;
-                    }
+                    n += 1;
                 }
             }
-            let cov = body / 4.0;
-            let key_cov = (key / 4.0).min(cov);
-            let a = (cov * 255.0) as u8;
-            // #07C160 底，钥匙孔纯白
-            let green = [7.0, 193.0, 96.0];
-            let t = if cov > 0.0 { key_cov / cov } else { 0.0 };
-            out.push((green[0] * (1.0 - t) + 255.0 * t) as u8);
-            out.push((green[1] * (1.0 - t) + 255.0 * t) as u8);
-            out.push((green[2] * (1.0 - t) + 255.0 * t) as u8);
-            out.push(a);
+            let o = ((y * to + x) * 4) as usize;
+            for c in 0..4 {
+                out[o + c] = (acc[c] / n) as u8;
+            }
         }
     }
     out
-}
-
-fn in_round_rect(x: f32, y: f32, n: f32, r: f32) -> bool {
-    if x < 0.0 || y < 0.0 || x > n || y > n {
-        return false;
-    }
-    let (cx, cy) = (
-        x.clamp(r, n - r),
-        y.clamp(r, n - r),
-    );
-    let (dx, dy) = (x - cx, y - cy);
-    dx * dx + dy * dy <= r * r
 }
 
 /// 把 RGBA 像素做成 Win32 的 `HICON`（托盘用）。

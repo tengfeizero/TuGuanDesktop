@@ -20,6 +20,8 @@ log = "0.4"
 env_logger = "0.11"
 raw-window-handle = "0.6"
 zeroize = "1.9"
+# 只为了解内嵌的窗口/托盘图标 PNG（core 已经依赖 image，这里不引入新 crate）
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

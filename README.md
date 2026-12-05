@@ -81,7 +81,7 @@ cargo run --release --bin tuguan
 
 需要 Rust 1.80+。Windows 上推荐 MSVC 工具链；GNU 工具链也能编译（需要完整的 mingw-w64，`dlltool`/`as`/`ld` 缺一不可）。
 
-跑测试（加密往返、导入读回、密文校验、锁定再解锁、DPAPI 封装、节流曲线、图标几何）：
+跑测试（加密往返、导入读回、密文校验、锁定再解锁、DPAPI 封装、节流曲线、图标档位与缩放）：
 
 ```bash
 cargo test --workspace
@@ -93,11 +93,19 @@ cargo test --workspace
 
 ```powershell
 cargo build --release --bin tuguan
-candle -arch x64 -codepage:65001 -dVersion=0.1.0 installer\tuguan.wxs -o obj\
-light  -codepage:65001 -o dist\tuguan-desktop.msi obj\tuguan.wixobj
+candle -arch x64 -dVersion=0.1.0 installer\tuguan.wxs -o obj\
+light  -o dist\tuguan-desktop.msi obj\tuguan.wixobj
 ```
 
 装到 `%ProgramFiles%\TuGuan`，开始菜单和桌面各一个快捷方式，卸载会清干净；图库数据在 `%APPDATA%\TuGuan`，卸载不动它。
+
+### 图标
+
+桌面端图标和移动端是同一朵玫瑰：`crates/app/assets/icon-*.png` 由 `installer/make-icons.py` 从移动端自适应图标的前景图生成（黑底 + 移动端那朵花，补上启动器会裁出来的圆角），`installer/tuguan.ico` 用同一套参数。各尺寸是预渲染的——16/24/32 这类极小尺寸需要单独提亮锐化，否则花瓣暗部会和黑底糊成一团。改了图标样式就重跑脚本，把 PNG 和 ico 一起提交：
+
+```powershell
+python installer/make-icons.py <ic_launcher_foreground.png 路径>
+```
 
 CI 在 `.github/workflows/build.yml`：Windows 上 clippy + test + release 构建，产物是 `tuguan.exe` 和 `tuguan-desktop.msi`。
 
@@ -107,7 +115,8 @@ CI 在 `.github/workflows/build.yml`：Windows 上 clippy + test + release 构�
 crates/
 ├── core/    # 加密容器、密钥库、加密仓库（纯逻辑，可单测）
 └── app/     # egui 界面、后台任务、查看器瓦片渲染、Win32 原生能力（托盘/DPAPI/防截屏）
-installer/   # WiX 安装包定义与图标
+             assets/  # 各尺寸图标，编译期嵌进二进制
+installer/   # WiX 安装包定义、图标与图标生成脚本
 ```
 
 `core` 不依赖任何 UI，也不碰平台 API，将来要出 CLI 或别的前端可以直接复用。

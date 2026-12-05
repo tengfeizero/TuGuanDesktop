@@ -905,13 +905,34 @@ mod tests {
     fn icon_pixels_look_like_an_icon() {
         let rgba = crate::win::icon_rgba(32);
         assert_eq!(rgba.len(), 32 * 32 * 4);
-        // 中心（钥匙孔头部）应该是白的，四角是透明的
         let at = |x: usize, y: usize| {
             let i = (y * 32 + x) * 4;
             [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
         };
-        let c = at(16, 13);
-        assert!(c[3] == 255 && c[0] > 200, "中心应为不透明白色，实际 {c:?}");
+        // 玫瑰主体在中间：红通道明显压过绿通道（紫红花瓣）
+        let center = at(16, 16);
+        assert!(center[3] == 255, "中央应不透明，实际 {center:?}");
+        assert!(center[0] > 40, "中央应是花瓣，实际 {center:?}");
+        assert!(center[0] > center[1], "玫瑰应偏红/紫，红通道要压过绿");
+        // 靠近左上角但仍在瓦片内的位置是黑底（就是移动端那个 #000000 背景）
+        let corner_bg = at(3, 8);
+        assert!(
+            corner_bg[3] == 255 && corner_bg[0] < 30,
+            "瓦片内的边角应是黑底，实际 {corner_bg:?}"
+        );
+        // 圆角之外要透明，否则标题栏里会出现一块硬的直角
         assert_eq!(at(0, 0)[3], 0, "圆角外应透明");
+    }
+
+    #[test]
+    fn icon_scales_to_requested_size() {
+        // 非预渲染档位（例如 DPI 缩放要的 40）也要给出正好 size×size 的像素
+        for size in [20, 40, 96, 200] {
+            assert_eq!(
+                crate::win::icon_rgba(size).len(),
+                (size * size * 4) as usize,
+                "{size}px 尺寸不对"
+            );
+        }
     }
 }

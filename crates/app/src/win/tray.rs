@@ -115,6 +115,10 @@ pub fn spawn(tip: &str, ctx: egui::Context) -> Option<(TrayHandle, Receiver<Tray
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (msg_tx, msg_rx) = mpsc::channel();
     let icon = super::hicon_from_rgba(&super::icon_rgba(32), 32).unwrap_or(0);
+    if icon == 0 {
+        // HICON 没造出来的话通知区会留一个看不见的空位，比没人发现更糟
+        log::error!("托盘图标 HICON 创建失败");
+    }
 
     let shared = Shared {
         cmd_tx: Mutex::new(cmd_tx),
@@ -179,6 +183,8 @@ pub fn spawn(tip: &str, ctx: egui::Context) -> Option<(TrayHandle, Receiver<Tray
             write_wide(&mut nid.szTip, &tip);
             if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
                 log::error!("Shell_NotifyIconW(NIM_ADD) 失败");
+            } else {
+                log::info!("托盘图标已注册（HICON {icon}）");
             }
 
             let _ = hwnd_tx.send(hwnd as isize);
