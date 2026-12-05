@@ -40,6 +40,8 @@ pub struct App {
     pub auth_error: Option<String>,
     pub busy: bool,
     pub fails: u32,
+    /// 密码框是否需要在下一帧自动获得焦点
+    pub focus_pw: bool,
 
     // 图库
     pub metas: Vec<ImageMeta>,
@@ -86,6 +88,7 @@ impl App {
             auth_error: None,
             busy: false,
             fails: 0,
+            focus_pw: true,
             metas: Vec::new(),
             thumbs: HashMap::new(),
             thumb_pending: HashSet::new(),
@@ -117,6 +120,7 @@ impl App {
         self.deleting = None;
         self.pw.clear();
         self.auth_error = None;
+        self.focus_pw = true;
         self.screen = Screen::Unlock;
         self.ctx.request_repaint();
     }
@@ -481,6 +485,8 @@ fn upload_texture(ctx: &egui::Context, key: &str, dec: &Decoded) -> Option<egui:
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(debug_assertions)]
+        self.debug_autologin();
         self.drain();
         self.check_auto_lock(&ctx);
 
@@ -501,8 +507,24 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn toast_ui(&mut self, ctx: &egui::Context) {
-        let Some((msg, at)) = self.toast.clone() else {
+    /// 仅 debug 构建：`TUGUAN_DEBUG_PASSWORD` 存在时自动解锁，方便本地验收界面。
+    /// release 包里这段不会编译进去。
+    #[cfg(debug_assertions)]
+    fn debug_autologin(&mut self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static FIRED: AtomicBool = AtomicBool::new(false);
+        if FIRED.load(Ordering::Relaxed) || self.screen != Screen::Unlock {
+            return;
+        }
+        let Ok(pw) = std::env::var("TUGUAN_DEBUG_PASSWORD") else {
+            return;
+        };
+        FIRED.store(true, Ordering::Relaxed);
+        self.pw = pw;
+        self.submit_unlock();
+    }
+
+    fn toast_ui(&mut self, ctx: &egui::Context) {        let Some((msg, at)) = self.toast.clone() else {
             return;
         };
         if at.elapsed() > Duration::from_secs(4) {

@@ -62,7 +62,13 @@ pub struct Repository {
 }
 
 impl Repository {
+    /// 图库根目录。`TUGUAN_HOME` 可覆盖（便携版、多库、测试都用得上）。
     pub fn root_of_default() -> PathBuf {
+        if let Ok(dir) = std::env::var("TUGUAN_HOME") {
+            if !dir.trim().is_empty() {
+                return PathBuf::from(dir);
+            }
+        }
         // 优先 %APPDATA%/TuGuan，取不到就退回家目录
         if let Ok(appdata) = std::env::var("APPDATA") {
             return PathBuf::from(appdata).join("TuGuan");
@@ -385,6 +391,30 @@ mod tests {
         assert_eq!(repo.list()[0].name, "新名字.jpg");
         repo.delete(&meta.id).unwrap();
         assert!(repo.list().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 同一个实例：解锁 → 锁定 → 再解锁，图片仍然可读。覆盖界面上的「锁定」按钮路径。
+    #[test]
+    fn lock_then_unlock_same_instance() {
+        let root = temp_root("relock");
+        let src = root.join("in").join("b.png");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, sample_png()).unwrap();
+
+        let mut repo = Repository::init(&root, "password123").unwrap();
+        repo.import(std::slice::from_ref(&src), |_, _, _| {}).unwrap();
+        let id = repo.list()[0].id.clone();
+
+        repo.lock();
+        assert!(!repo.is_unlocked());
+        assert!(repo.list().is_empty(), "锁定后内存里不能留文件名");
+        assert!(matches!(repo.load_original_bytes(&id), Err(Error::Locked)));
+
+        repo.unlock("password123").unwrap();
+        assert!(repo.is_unlocked());
+        assert_eq!(repo.list().len(), 1);
+        assert_eq!(repo.load_original_bytes(&id).unwrap(), sample_png());
         let _ = fs::remove_dir_all(&root);
     }
 

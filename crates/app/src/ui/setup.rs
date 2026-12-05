@@ -51,6 +51,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             "setup-pw2",
                             true,
                         );
+                        if app.focus_pw {
+                            r1.request_focus();
+                            app.focus_pw = false;
+                        }
 
                         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter))
                             && (r1.has_focus() || r2.has_focus());

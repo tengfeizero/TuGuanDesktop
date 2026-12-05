@@ -32,6 +32,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     .show(ui, |ui| {
                         ui.set_width(300.0);
                         let r = widgets::field(ui, 300.0, &mut app.pw, "主密码", "unlock-pw", true);
+                        if app.focus_pw {
+                            r.request_focus();
+                            app.focus_pw = false;
+                        }
+                        // 一旦重新输入，就把上一次的错误提示收掉，避免看起来像刚输错
+                        if r.changed() {
+                            app.auth_error = None;
+                        }
                         ui.add_space(14.0);
 
                         let label = if app.busy { "解锁中…" } else { "解锁" };

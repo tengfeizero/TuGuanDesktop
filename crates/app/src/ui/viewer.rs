@@ -390,22 +390,40 @@ fn chrome(v: &mut Viewer, ui: &mut egui::Ui, rect: Rect, now: f64) -> bool {
     let bar_h = 46.0;
     let top = Rect::from_min_size(rect.min, Vec2::new(rect.width(), bar_h));
     let painter = ui.painter_at(top);
-    // 从上到下的黑色渐隐，不遮住图片主体
-    painter.rect_filled(top, egui::CornerRadius::ZERO, Color32::from_black_alpha(90));
+    // 真正的上下渐隐：顶部深、底部透明，既压住图片又不闷
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(top.left_top(), Color32::from_black_alpha(150));
+    mesh.colored_vertex(top.right_top(), Color32::from_black_alpha(150));
+    mesh.colored_vertex(top.left_bottom(), Color32::TRANSPARENT);
+    mesh.colored_vertex(top.right_bottom(), Color32::TRANSPARENT);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
 
-    let name_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 16.0, rect.top() + 12.0),
-        Vec2::new((rect.width() - 150.0).max(80.0), 22.0),
+    // 文件名直接用 painter 左对齐画：ui.put(Label) 会在给定 rect 内居中，位置不可控
+    let name_width = (rect.width() - 150.0).max(80.0);
+    let mut job = egui::text::LayoutJob::single_section(
+        v.name.clone(),
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(13.5),
+            color: Color32::from_gray(235),
+            ..Default::default()
+        },
     );
-    ui.put(
-        name_rect,
-        egui::Label::new(
-            egui::RichText::new(&v.name)
-                .size(13.5)
-                .color(Color32::from_gray(235)),
-        )
-        .truncate()
-        .selectable(false),
+    job.wrap = egui::text::TextWrapping {
+        max_width: name_width,
+        max_rows: 1,
+        break_anywhere: false,
+        overflow_character: Some('…'),
+    };
+    let galley = painter.layout_job(job);
+    painter.galley(
+        Pos2::new(
+            rect.left() + 16.0,
+            rect.top() + 12.0 + (22.0 - galley.size().y) * 0.5,
+        ),
+        galley,
+        Color32::WHITE,
     );
 
     let close_rect = Rect::from_min_size(
@@ -438,12 +456,29 @@ fn chrome(v: &mut Viewer, ui: &mut egui::Ui, rect: Rect, now: f64) -> bool {
         let alpha = ((5.0 - hint_age) / 1.0).clamp(0.0, 1.0);
         // 底部提示要用整屏的 painter，顶部那个被裁到 46px 了
         let full = ui.painter_at(rect);
-        full.text(
-            Pos2::new(rect.center().x, rect.bottom() - 24.0),
-            egui::Align2::CENTER_CENTER,
-            "滚轮缩放 · 拖动平移 · 双击 1:1 · ← → 切换 · Esc 关闭",
+        let color = Color32::from_white_alpha((190.0 * alpha) as u8);
+        let galley = full.layout(
+            "滚轮缩放 · 拖动平移 · 双击 1:1 · ← → 切换 · Esc 关闭".to_owned(),
             egui::FontId::proportional(12.0),
-            Color32::from_white_alpha((130.0 * alpha) as u8),
+            color,
+            f32::INFINITY,
+        );
+        let size = galley.size();
+        let center = Pos2::new(rect.center().x, rect.bottom() - 28.0);
+        // 深色药丸衬底：提示压在浅色图片上时也读得清
+        let bg = Rect::from_center_size(center, size + Vec2::new(26.0, 13.0));
+        full.rect_filled(
+            bg,
+            egui::CornerRadius::same(11),
+            Color32::from_black_alpha((120.0 * alpha) as u8),
+        );
+        full.galley(
+            Pos2::new(
+                bg.center().x - size.x * 0.5,
+                bg.center().y - size.y * 0.5,
+            ),
+            galley,
+            color,
         );
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(100));
