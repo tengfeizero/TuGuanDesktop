@@ -2,6 +2,9 @@
 **/target
 *.exe
 *.pdb
+*.msi
+/obj
+/dist
 .DS_Store
 .idea/
 .vscode/

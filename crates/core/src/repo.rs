@@ -115,6 +115,30 @@ impl Repository {
         Ok(())
     }
 
+    /// 用外部保管的 DEK 直接解锁（本机免密）。
+    ///
+    /// 拿到的字节是否真是这把 DEK，由 `metadata.json` 的 GCM 校验回答：
+    /// 解不开就把密钥扔掉并报 `WrongPassword`，绝不用可疑密钥继续往下写。
+    pub fn unlock_with_dek(&mut self, dek: [u8; KEY_LEN]) -> Result<()> {
+        self.vault.adopt_dek(dek);
+        match self.load_meta() {
+            Ok(metas) => {
+                self.metas = metas;
+                Ok(())
+            }
+            Err(e) => {
+                self.vault.lock();
+                Err(e)
+            }
+        }
+    }
+
+    /// 在锁内读 DEK，不把密钥拷到外面。用于「再包一份交给 DPAPI」这类一次性操作。
+    pub fn with_dek<R>(&self, f: impl FnOnce(&[u8; KEY_LEN]) -> R) -> Result<R> {
+        let dek = self.dek()?;
+        Ok(f(dek))
+    }
+
     /// 锁定：清 DEK、清内存里的文件名。
     pub fn lock(&mut self) {
         self.vault.lock();
@@ -391,6 +415,31 @@ mod tests {
         assert_eq!(repo.list()[0].name, "新名字.jpg");
         repo.delete(&meta.id).unwrap();
         assert!(repo.list().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 外部保管的 DEK（本机免密）也要能解开，并且错密钥必须被 GCM 拦住。
+    #[test]
+    fn unlock_with_adopted_dek() {
+        let root = temp_root("adopt");
+        let src = root.join("in").join("c.png");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, sample_png()).unwrap();
+
+        let mut repo = Repository::init(&root, "password123").unwrap();
+        repo.import(std::slice::from_ref(&src), |_, _, _| {}).unwrap();
+        let id = repo.list()[0].id.clone();
+        let dek = repo.with_dek(|k| *k).unwrap();
+
+        repo.lock();
+        repo.unlock_with_dek(dek).unwrap();
+        assert!(repo.is_unlocked());
+        assert_eq!(repo.load_original_bytes(&id).unwrap(), sample_png());
+
+        // 错的 DEK：metadata.json 解不开 → 必须报错且退回锁定状态
+        repo.lock();
+        assert!(repo.unlock_with_dek([7u8; KEY_LEN]).is_err());
+        assert!(!repo.is_unlocked(), "密钥不可信时不能留在解锁状态");
         let _ = fs::remove_dir_all(&root);
     }
 

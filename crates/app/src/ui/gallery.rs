@@ -40,7 +40,7 @@ fn top_bar(app: &mut App, ui: &mut egui::Ui) {
                         .add_sized([84.0, 32.0], theme::ghost_button("锁定"))
                         .clicked()
                     {
-                        app.lock_now();
+                        app.lock_now(None);
                     }
                     ui.add_space(8.0);
                     if ui

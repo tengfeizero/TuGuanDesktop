@@ -3784,8 +3784,11 @@ dependencies = [
  "egui",
  "env_logger",
  "log",
+ "raw-window-handle",
  "rfd",
  "tg_core",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

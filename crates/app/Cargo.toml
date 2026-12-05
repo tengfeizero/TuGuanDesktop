@@ -18,3 +18,15 @@ egui = "0.38"
 rfd = "0.18"
 log = "0.4"
 env_logger = "0.11"
+raw-window-handle = "0.6"
+zeroize = "1.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security_Cryptography",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

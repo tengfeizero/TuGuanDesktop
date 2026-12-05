@@ -47,7 +47,37 @@ struct KeyringFile {
 }
 
 pub const KEYRING_FILE: &str = "keyring.json";
+/// 本机凭据文件（内容由平台侧决定：Windows 上是 DPAPI 密文块）。
+pub const LOCAL_KEY_FILE: &str = "local-key.bin";
 pub const MIN_PASSWORD_LEN: usize = 8;
+
+/// 本机凭据文件路径。它和 `keyring.json` 放在一起，但**不含任何可离线解开的密钥**。
+pub fn local_key_path(root: &Path) -> PathBuf {
+    root.join(LOCAL_KEY_FILE)
+}
+
+pub fn has_local_key(root: &Path) -> bool {
+    local_key_path(root).is_file()
+}
+
+/// 写入（或覆盖）本机凭据。内容必须已经是平台加密后的密文块。
+pub fn save_local_key(root: &Path, blob: &[u8]) -> Result<()> {
+    fs::create_dir_all(root)?;
+    crypto::write_atomic(&local_key_path(root), blob)?;
+    Ok(())
+}
+
+pub fn load_local_key(root: &Path) -> Option<Vec<u8>> {
+    fs::read(local_key_path(root)).ok()
+}
+
+pub fn clear_local_key(root: &Path) -> Result<()> {
+    match fs::remove_file(local_key_path(root)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
 
 pub struct Vault {
     path: PathBuf,
@@ -160,6 +190,15 @@ impl Vault {
             Some(d) => Ok(&**d),
             None => Err(Error::Locked),
         }
+    }
+
+    /// 直接把一把现成的 DEK 装进来，不校验密码。
+    ///
+    /// 只给「本机凭据」这类外部保管方案用（DPAPI 解出来的字节），
+    /// 是否真的是这把 DEK 由后续解密 `metadata.json` 时的 GCM 校验负责——
+    /// 密钥不对就解不开，不会悄悄用错密钥写坏数据。
+    pub fn adopt_dek(&mut self, dek: [u8; KEY_LEN]) {
+        self.dek = Some(Zeroizing::new(dek));
     }
 
     /// 改密码：验证旧密码 → 用新 salt 重新派生 KEK → 只重新包裹 DEK。

@@ -2,8 +2,8 @@
 
 把图片放进一个**连文件被拷走也打不开**的加密图库。手机端 [TuGuan](https://github.com/tengfeizero/TuGuan) 的桌面版本，同一套 `TG01` 加密容器。
 
-> **当前状态**：第 1 步骨架已跑通 —— 设置主密码 → 解锁 → 导入 → 列表 → 查看器（缩放 / 平移 / 瓦片渲染）。
-> 托盘、空闲锁定策略、防截屏、安装包留到后续阶段。
+> **当前状态**：主流程全部可用 —— 设置主密码 → 解锁 → 导入 → 列表 → 查看器（缩放 / 平移 / 瓦片渲染），
+> 外加托盘常驻、空闲自动锁定、防截屏、本机免密（DPAPI）、密码错误节流、MSI 安装包。
 
 ## 为什么必须加密
 
@@ -23,6 +23,7 @@
 | KEK | 内存 | 解锁期间 |
 | DEK | `keyring.json` 里的密文 | 解锁期间在内存 |
 | 图片 | `images/<id>.img`，`TG01` 容器 | 一直是密文 |
+| 本机凭据（可选） | `local-key.bin`，DPAPI 密文 | 一直存在，可随时撤销 |
 
 改密码只需要用新 KEK 重新包裹那 32 字节 DEK，不必重加密整个图库。
 
@@ -35,16 +36,38 @@
 | 别的程序翻你的 `%APPDATA%` | ❌ 看到的是 `TG01` 密文 |
 | 电脑丢了，硬盘被拆下来读 | ❌ 没有主密码解不开 |
 | 攻击者拿到全部文件 + `keyring.json` | ❌ 需要爆破主密码，Argon2id 单次 64 MiB |
-| 程序运行中被调试/内存 dump | ⚠️ 能拿到 DEK —— 任何本地加密都挡不住这个 |
+| 用截屏 / 录屏 / 屏幕共享偷看 | ❌ 窗口被系统排除在捕获之外（画面里根本不出现） |
+| 程序运行中被调试 / 内存 dump | ⚠️ 能拿到 DEK —— 任何本地加密都挡不住这个 |
 | 你自己忘记主密码 | ❌ 图片永久无法恢复，没有后门 |
 
-最后一条是设计选择，不是缺陷：能恢复的密钥，别人也能恢复。
+最后两条是设计选择，不是缺陷：能恢复的密钥，别人也能恢复。
+
+### 本机免密（默认关闭）
+
+勾选「在这台电脑上免密打开」后，程序会用 **DPAPI**（`CryptProtectData`，用户作用域 + 固定 entropy）把 32 字节 DEK 再包一份存成 `local-key.bin`：
+
+- 换机器、换 Windows 账户、把文件拷到别人的电脑 → ❌ 解不开
+- **同一台机器、同一个登录用户**，人已经坐在你的桌面会话里 → ✅ 直接打开
+
+也就是说它换掉的是「每次输密码」，不是「防住坐在你电脑前的人」。接受不了就保持不勾选；勾了想撤销，就在解锁页取消勾选再解锁一次。
+
+## 隐私行为
+
+| 行为 | 说明 |
+|---|---|
+| 关闭窗口 | **收进托盘**，不退出。托盘菜单「退出」才真正结束 |
+| 切到别的窗口 3 分钟 | 自动锁定，回解锁页 |
+| 10 分钟没有键鼠输入 | 自动锁定 |
+| 收进托盘 | 立刻锁定，托盘图标提示图库状态 |
+| 解锁密码输错 | 前 4 次不罚；之后 1、2、4、8… 秒翻倍，封顶 5 分钟 |
+| 截图 / 录屏 / 屏幕共享 | `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`，窗口不出现在捕获内容里 |
 
 ## 目录布局
 
 ```
 %APPDATA%/TuGuan/
 ├── keyring.json         # KEK 包裹的 DEK
+├── local-key.bin        # 可选：DPAPI 包裹的 DEK（本机免密）
 ├── metadata.json        # 图库元数据（整体加密，锁定后连文件名都读不到）
 ├── images/<id>.img      # 原图密文
 └── thumbs/<id>.jpg      # 缩略图密文（内容为 JPEG）
@@ -56,32 +79,46 @@
 cargo run --release --bin tuguan
 ```
 
-需要 Rust 1.80+。Windows 上推荐 MSVC 工具链；GNU 工具链也能编译。
+需要 Rust 1.80+。Windows 上推荐 MSVC 工具链；GNU 工具链也能编译（需要完整的 mingw-w64，`dlltool`/`as`/`ld` 缺一不可）。
 
-跑核心测试（加密往返、导入读回、密文校验）：
+跑测试（加密往返、导入读回、密文校验、锁定再解锁、DPAPI 封装、节流曲线、图标几何）：
 
 ```bash
-cargo test -p tg_core
+cargo test --workspace
 ```
 
-CI 在 `.github/workflows/build.yml`：Windows 上 clippy + test + release 构建，产物 `tuguan.exe`。
+### 打 MSI 安装包
+
+安装包定义在 `installer/tuguan.wxs`，用 WiX Toolset v3 的 `candle` / `light` 直接编译，不依赖 `cargo-wix`：
+
+```powershell
+cargo build --release --bin tuguan
+candle -arch x64 -codepage:65001 -dVersion=0.1.0 installer\tuguan.wxs -o obj\
+light  -codepage:65001 -o dist\tuguan-desktop.msi obj\tuguan.wixobj
+```
+
+装到 `%ProgramFiles%\TuGuan`，开始菜单和桌面各一个快捷方式，卸载会清干净；图库数据在 `%APPDATA%\TuGuan`，卸载不动它。
+
+CI 在 `.github/workflows/build.yml`：Windows 上 clippy + test + release 构建，产物是 `tuguan.exe` 和 `tuguan-desktop.msi`。
 
 ## 目录结构
 
 ```
 crates/
 ├── core/    # 加密容器、密钥库、加密仓库（纯逻辑，可单测）
-└── app/     # egui 界面、后台任务、查看器瓦片渲染
+└── app/     # egui 界面、后台任务、查看器瓦片渲染、Win32 原生能力（托盘/DPAPI/防截屏）
+installer/   # WiX 安装包定义与图标
 ```
 
-`core` 不依赖任何 UI，将来要出 CLI 或别的前端可以直接复用。
+`core` 不依赖任何 UI，也不碰平台 API，将来要出 CLI 或别的前端可以直接复用。
 
 ## 已知限制
 
 - 只支持 `image` crate 能解的格式（JPEG / PNG / GIF / WebP / BMP / TIFF），HEIC 需要额外解码器。
 - 导入是「移动」语义：导入成功后原文件会被删除，否则隐私无从谈起。
 - 解码后在内存里是整张 RGBA，超大图（>100 MP）可能吃满内存。
-- 还没做安装包与代码签名。
+- 只有 Windows 实现了托盘、DPAPI、防截屏；其他平台上这些能力静默缺席（界面照常）。
+- 安装包没有代码签名，SmartScreen 会提示「未知发布者」。
 
 ## License
 

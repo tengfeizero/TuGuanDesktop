@@ -7,6 +7,8 @@ use crate::jobs::{self, Job, JobSender};
 use crate::theme;
 use crate::ui;
 use crate::ui::viewer::Viewer;
+use crate::win::tray::{self, TrayCmd, TrayHandle};
+use crate::win::{self, dpapi};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -15,8 +17,52 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tg_core::{Decoded, ImageMeta, Repository};
 
-/// 窗口失焦多久后自动锁定。桌面端最常见的泄露场景就是「人离开、屏幕亮着」。
-const AUTO_LOCK: Duration = Duration::from_secs(5 * 60);
+/// 窗口失焦多久后自动锁定：人走开、切到别的应用，屏幕还亮着。
+const AUTO_LOCK_UNFOCUSED: Duration = Duration::from_secs(3 * 60);
+/// 完全没有键鼠输入多久后锁定：人还坐着，但已经很久没看图了。
+const AUTO_LOCK_IDLE: Duration = Duration::from_secs(10 * 60);
+/// 前几次输错不惩罚，从第 `FREE_ATTEMPTS + 1` 次开始指数退避。
+const FREE_ATTEMPTS: u32 = 4;
+/// 退避上限。
+const MAX_LOCKOUT: Duration = Duration::from_secs(300);
+
+/// 空闲锁定阈值。debug 下允许用环境变量压到几秒，方便验收这条链路。
+fn idle_limit() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(d) = debug_secs("TUGUAN_DEBUG_IDLE_SECS") {
+        return d;
+    }
+    AUTO_LOCK_IDLE
+}
+
+fn unfocused_limit() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(d) = debug_secs("TUGUAN_DEBUG_UNFOCUSED_SECS") {
+        return d;
+    }
+    AUTO_LOCK_UNFOCUSED
+}
+
+#[cfg(debug_assertions)]
+fn debug_secs(key: &str) -> Option<Duration> {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_secs)
+}
+
+/// 输错 `fails` 次之后要等多久才能再试。
+///
+/// 前 `FREE_ATTEMPTS` 次不罚（手抖是常态），之后 1、2、4、8… 秒翻倍，
+/// 封顶 5 分钟。真正挡爆破的是 Argon2 的串行成本，这里只是把脚本化重试
+/// 的手速压到没有意义。
+fn lockout_delay(fails: u32) -> Option<Duration> {
+    if fails <= FREE_ATTEMPTS {
+        return None;
+    }
+    let step = (fails - FREE_ATTEMPTS).saturating_sub(1).min(9);
+    Some(Duration::from_secs(1u64 << step).min(MAX_LOCKOUT))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
@@ -42,6 +88,12 @@ pub struct App {
     pub fails: u32,
     /// 密码框是否需要在下一帧自动获得焦点
     pub focus_pw: bool,
+    /// 解锁页的「在这台电脑上免密打开」勾选状态
+    pub remember_me: bool,
+    /// 本机凭据是否已存在（`local-key.bin`）
+    pub local_key: bool,
+    /// 输错太多次时的封禁截止时间
+    pub blocked_until: Option<Instant>,
 
     // 图库
     pub metas: Vec<ImageMeta>,
@@ -57,6 +109,20 @@ pub struct App {
 
     // 自动锁定
     unfocused_since: Option<Instant>,
+    /// 最近一次键鼠活动时间，空闲锁定靠它
+    last_input: Instant,
+
+    // 窗口 / 托盘
+    hwnd: Option<isize>,
+    /// 是否成功设置了「排除捕获」（防截屏）
+    pub capture_excluded: bool,
+    tray: Option<TrayHandle>,
+    tray_rx: Option<Receiver<TrayCmd>>,
+    tray_tip: String,
+    /// 窗口当前是否藏在托盘里
+    hidden: bool,
+    /// 允许真正退出（用户点了退出，或托盘不可用时的兜底）
+    allow_close: bool,
 }
 
 impl App {
@@ -70,8 +136,15 @@ impl App {
         } else {
             None
         };
+        let local_key = initialized && tg_core::has_local_key(&root);
+        // 仅 debug：让验收脚本能直接打开「本机免密」这条链路
+        #[cfg(debug_assertions)]
+        let remember = std::env::var("TUGUAN_DEBUG_REMEMBER").is_ok_and(|v| v == "1");
+        #[cfg(not(debug_assertions))]
+        let remember = false;
+        let remember_me = local_key || remember;
 
-        Self {
+        let mut app = Self {
             root,
             repo,
             screen: if initialized {
@@ -89,6 +162,9 @@ impl App {
             busy: false,
             fails: 0,
             focus_pw: true,
+            remember_me,
+            local_key,
+            blocked_until: None,
             metas: Vec::new(),
             thumbs: HashMap::new(),
             thumb_pending: HashSet::new(),
@@ -98,7 +174,31 @@ impl App {
             toast: None,
             viewer: None,
             unfocused_since: None,
+            last_input: Instant::now(),
+            hwnd: None,
+            capture_excluded: false,
+            tray: None,
+            tray_rx: None,
+            tray_tip: String::new(),
+            hidden: false,
+            allow_close: false,
+        };
+
+        // 本机凭据存在就直接开锁，连密码框都不用露出来
+        if app.screen == Screen::Unlock && app.local_key {
+            app.try_local_unlock();
         }
+        // 仅 debug：把「已输错 N 次」的状态摆出来，方便截图验收倒计时界面
+        #[cfg(debug_assertions)]
+        if let Ok(v) = std::env::var("TUGUAN_DEBUG_FAILS") {
+            if let Ok(n) = v.parse::<u32>() {
+                app.fails = n;
+                if let Some(wait) = lockout_delay(n) {
+                    app.blocked_until = Some(Instant::now() + wait);
+                }
+            }
+        }
+        app
     }
 
     pub fn notify(&mut self, msg: impl Into<String>) {
@@ -106,7 +206,10 @@ impl App {
     }
 
     /// 锁定：清 DEK、清位图、回到解锁页。
-    pub fn lock_now(&mut self) {
+    ///
+    /// `reason` 会以 toast 形式说明为什么突然锁了（自动锁定最容易让人困惑），
+    /// 手动点「锁定」时传 `None`。
+    pub fn lock_now(&mut self, reason: Option<&str>) {
         if let Some(repo) = &self.repo {
             if let Ok(mut guard) = repo.lock() {
                 guard.lock();
@@ -121,14 +224,124 @@ impl App {
         self.pw.clear();
         self.auth_error = None;
         self.focus_pw = true;
+        self.remember_me = self.local_key;
         self.screen = Screen::Unlock;
+        if let Some(r) = reason {
+            self.notify(r);
+        }
+        self.update_tray_tip();
         self.ctx.request_repaint();
+    }
+
+    /// 距离可以再次尝试解锁还有几秒（没有封禁则返回 `None`）。
+    pub fn lockout_remaining(&self) -> Option<u64> {
+        let until = self.blocked_until?;
+        let now = Instant::now();
+        if until <= now {
+            return None;
+        }
+        Some((until - now).as_secs() + 1)
+    }
+
+    fn register_failure(&mut self) {
+        self.fails += 1;
+        if let Some(wait) = lockout_delay(self.fails) {
+            self.blocked_until = Some(Instant::now() + wait);
+            log::info!("解锁连续失败 {} 次，等待 {} 秒", self.fails, wait.as_secs());
+        } else {
+            log::info!("解锁失败 {} 次", self.fails);
+        }
+    }
+
+    /// 用本机凭据（DPAPI）免密解锁。返回是否成功。
+    ///
+    /// 密文只在这台机器 + 这个 Windows 用户下能解开；换个地方就会失败，
+    /// 此时把没用的残骸清掉，避免每次启动都白试一次。
+    pub fn try_local_unlock(&mut self) -> bool {
+        let Some(raw) = tg_core::load_local_key(&self.root) else {
+            return false;
+        };
+        let dek = match dpapi::unseal(&raw) {
+            Ok(d) if d.len() == tg_core::KEY_LEN => d,
+            _ => {
+                let _ = tg_core::clear_local_key(&self.root);
+                self.local_key = false;
+                self.remember_me = false;
+                self.auth_error = Some("本机凭据在这台电脑上解不开，已清除，请用主密码".into());
+                return false;
+            }
+        };
+
+        let Some(repo) = self.repo.clone() else {
+            return false;
+        };
+        let mut key = [0u8; tg_core::KEY_LEN];
+        key.copy_from_slice(&dek);
+        let metas = match repo.lock() {
+            Ok(mut guard) => match guard.unlock_with_dek(key) {
+                Ok(()) => guard.list().to_vec(),
+                Err(_) => {
+                    drop(guard);
+                    let _ = tg_core::clear_local_key(&self.root);
+                    self.local_key = false;
+                    self.remember_me = false;
+                    self.auth_error =
+                        Some("本机凭据与图库不匹配，已清除，请用主密码".into());
+                    return false;
+                }
+            },
+            Err(_) => return false,
+        };
+
+        self.metas = metas;
+        self.screen = Screen::Gallery;
+        self.notify("已用本机凭据打开");
+        self.update_tray_tip();
+        true
+    }
+
+    /// 把当前 DEK 交给 DPAPI 再包一份存好（在后台线程做，不卡界面）。
+    fn persist_local_key(&mut self) {
+        let Some(repo) = self.repo.clone() else { return };
+        let root = self.root.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        jobs::spawn(ctx, move || {
+            let outcome = (|| -> std::result::Result<(), String> {
+                let guard = repo.lock().map_err(|e| e.to_string())?;
+                let blob = guard
+                    .with_dek(|dek| dpapi::seal(dek))
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                tg_core::save_local_key(&root, &blob).map_err(|e| e.to_string())
+            })();
+            match &outcome {
+                Ok(()) => log::info!("本机凭据已写入 {}", tg_core::local_key_path(&root).display()),
+                Err(e) => log::warn!("本机凭据写入失败：{e}"),
+            }
+            let _ = tx.send(Job::LocalKeySaved(outcome.is_ok(), outcome.err()));
+        });
+    }
+
+    fn update_tray_tip(&mut self) {
+        let tip = match self.screen {
+            Screen::Gallery if self.metas.is_empty() => "图管 · 图库是空的".to_owned(),
+            Screen::Gallery => format!("图管 · {} 张照片", self.metas.len()),
+            _ => "图管 · 已锁定".to_owned(),
+        };
+        if tip == self.tray_tip {
+            return;
+        }
+        self.tray_tip = tip.clone();
+        if let Some(t) = &self.tray {
+            t.set_tip(tip);
+        }
     }
 
     // ---------- 后台任务 ----------
 
     pub fn submit_unlock(&mut self) {
-        if self.busy {
+        if self.busy || self.lockout_remaining().is_some() {
             return;
         }
         let repo = match &self.repo {
@@ -421,10 +634,19 @@ impl App {
                 Job::Unlocked(metas) => {
                     self.busy = false;
                     self.fails = 0;
+                    self.blocked_until = None;
                     self.pw.clear();
                     self.auth_error = None;
                     self.metas = metas;
                     self.screen = Screen::Gallery;
+                    // 勾了「在这台电脑上免密打开」就顺手把 DEK 再包一份存下
+                    if self.remember_me {
+                        self.persist_local_key();
+                    } else if self.local_key {
+                        let _ = tg_core::clear_local_key(&self.root);
+                        self.local_key = false;
+                    }
+                    self.update_tray_tip();
                 }
                 Job::Ready(repo, metas) => {
                     self.busy = false;
@@ -434,9 +656,26 @@ impl App {
                     self.metas = metas;
                     self.repo = Some(repo);
                     self.screen = Screen::Gallery;
+                    if self.remember_me {
+                        self.persist_local_key();
+                    }
+                    self.update_tray_tip();
                 }
                 Job::Notice(msg) => {
                     self.notify(msg);
+                }
+                Job::LocalKeySaved(ok, err) => {
+                    if ok {
+                        self.local_key = true;
+                        self.notify("已开启本机免密");
+                    } else {
+                        self.local_key = false;
+                        self.remember_me = false;
+                        self.notify(format!(
+                            "本机免密没能开启：{}",
+                            err.unwrap_or_else(|| "未知原因".into())
+                        ));
+                    }
                 }
                 Job::Failed(msg) => {
                     self.busy = false;
@@ -444,30 +683,109 @@ impl App {
                         self.notify(msg);
                     } else {
                         self.auth_error = Some(msg);
-                        self.fails += 1;
+                        self.register_failure();
                     }
                 }
             }
         }
     }
 
+    /// 两条自动锁定线：失焦（人走开）+ 空闲（人还在但很久没动手）。
     fn check_auto_lock(&mut self, ctx: &egui::Context) {
         if self.screen != Screen::Gallery {
             return;
         }
-        let focused = ctx.input(|i| i.focused);
-        if focused {
-            self.unfocused_since = None;
+        let now = Instant::now();
+
+        // 任何键鼠事件都算「有人」，遍历一次事件列表即可
+        let active = ctx.input(|i| !i.events.is_empty() || i.pointer.any_down());
+        if active {
+            self.last_input = now;
+        }
+        if now.duration_since(self.last_input) >= idle_limit() {
+            self.lock_now(Some("空闲太久，已自动锁定"));
             return;
         }
-        let now = Instant::now();
-        let since = *self.unfocused_since.get_or_insert(now);
-        if now.duration_since(since) >= AUTO_LOCK {
-            self.lock_now();
+
+        if ctx.input(|i| i.focused) {
+            self.unfocused_since = None;
         } else {
-            // 失焦时 egui 默认不再重绘，这里主动排队一次，保证计时器能走
-            ctx.request_repaint_after(Duration::from_secs(2));
+            let since = *self.unfocused_since.get_or_insert(now);
+            if now.duration_since(since) >= unfocused_limit() {
+                self.lock_now(Some("窗口失焦超时，已自动锁定"));
+                return;
+            }
         }
+
+        // 隐藏 / 失焦时 egui 默认不再重绘，这里主动排队，保证计时器能走
+        ctx.request_repaint_after(Duration::from_secs(2));
+    }
+
+    /// 首次拿到窗口句柄后做三件平台相关的事：防截屏、托盘、窗口图标已在启动时设好。
+    fn init_platform(&mut self, frame: &eframe::Frame) {
+        if self.hwnd.is_some() {
+            return;
+        }
+        if let Some(h) = win::hwnd_of(frame) {
+            self.hwnd = Some(h);
+            self.capture_excluded = win::exclude_from_capture(h);
+            log::info!("防截屏（排除捕获）：{}", self.capture_excluded);
+        }
+        if let Some((handle, rx)) = tray::spawn("图管 · 已锁定", self.ctx.clone()) {
+            self.tray = Some(handle);
+            self.tray_rx = Some(rx);
+            self.update_tray_tip();
+        }
+    }
+
+    fn pump_tray(&mut self, ctx: &egui::Context) {
+        let mut cmds = Vec::new();
+        if let Some(rx) = &self.tray_rx {
+            while let Ok(c) = rx.try_recv() {
+                cmds.push(c);
+            }
+        }
+        for cmd in cmds {
+            match cmd {
+                TrayCmd::Show => self.show_from_tray(ctx),
+                TrayCmd::Lock => self.lock_now(None),
+                TrayCmd::Quit => {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    /// 把窗口藏到托盘，而不是退出。没有托盘可用时老实退出。
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        if self.tray.is_none() {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        // 藏起来之前先锁上：窗口可能被截屏工具/远程桌面盯着
+        if self.screen == Screen::Gallery {
+            self.lock_now(None);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        // 隐藏后仍要跑逻辑（空闲锁定、托盘命令），否则计时器会停摆
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        self.hidden = true;
+        if let Some(t) = &self.tray {
+            t.balloon(
+                "图管仍在运行",
+                "双击托盘图标重新打开；托盘菜单里的「退出」才会真正结束程序",
+            );
+        }
+    }
+
+    fn show_from_tray(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.hidden = false;
+        self.last_input = Instant::now();
+        self.unfocused_since = None;
     }
 }
 
@@ -483,12 +801,20 @@ fn upload_texture(ctx: &egui::Context, key: &str, dec: &Decoded) -> Option<egui:
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.init_platform(frame);
         #[cfg(debug_assertions)]
         self.debug_autologin();
         self.drain();
+        self.pump_tray(&ctx);
         self.check_auto_lock(&ctx);
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            // 点 X 不是退出，是收进托盘——退出走托盘菜单，避免手滑关掉后以为程序没了
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_to_tray(&ctx);
+        }
 
         match self.screen {
             Screen::Setup => ui::setup::show(self, ui),
@@ -503,6 +829,11 @@ impl eframe::App for App {
         }
 
         self.toast_ui(&ctx);
+    }
+
+    fn on_exit(&mut self) {
+        // 托盘图标随句柄一起移除，别在通知区留个点不动的图标
+        self.tray = None;
     }
 }
 
@@ -550,5 +881,37 @@ impl App {
                     });
             });
         ctx.request_repaint_after(Duration::from_millis(120));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lockout_grows_then_caps() {
+        // 前 4 次手抖不罚
+        for f in 0..=FREE_ATTEMPTS {
+            assert!(lockout_delay(f).is_none(), "第 {f} 次不该被罚");
+        }
+        assert_eq!(lockout_delay(5), Some(Duration::from_secs(1)));
+        assert_eq!(lockout_delay(6), Some(Duration::from_secs(2)));
+        assert_eq!(lockout_delay(7), Some(Duration::from_secs(4)));
+        // 无限翻倍会被封顶拦住
+        assert_eq!(lockout_delay(40), Some(MAX_LOCKOUT));
+    }
+
+    #[test]
+    fn icon_pixels_look_like_an_icon() {
+        let rgba = crate::win::icon_rgba(32);
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+        // 中心（钥匙孔头部）应该是白的，四角是透明的
+        let at = |x: usize, y: usize| {
+            let i = (y * 32 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        let c = at(16, 13);
+        assert!(c[3] == 255 && c[0] > 200, "中心应为不透明白色，实际 {c:?}");
+        assert_eq!(at(0, 0)[3], 0, "圆角外应透明");
     }
 }

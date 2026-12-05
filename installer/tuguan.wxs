@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  图管桌面端的 MSI 安装包定义（WiX Toolset v3）。
+
+  用 candle/light 直接编译，不走 cargo-wix：只有"一个 exe + 一个快捷方式"，
+  自己写反而更可控，也不会被模板版本牵着走。
+
+  构建（在仓库根目录，先执行 cargo build 的 release 构建）：
+    candle -arch x64 -codepage:65001 -dVersion=0.1.0 installer\tuguan.wxs -o obj\
+    light  -codepage:65001 -o tuguan-desktop.msi obj\tuguan.wixobj
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+      Id="*"
+      Name="图管 TuGuan"
+      Language="2052"
+      Version="$(var.Version)"
+      Manufacturer="tengfeizero"
+      UpgradeCode="CCB67EA6-102E-4280-8775-ECAA20131016">
+
+    <Package
+        InstallerVersion="500"
+        Compressed="yes"
+        InstallScope="perMachine"
+        Platform="x64"
+        Description="图管：信封加密的私密相册"
+        Comments="所有图片以 AES-256-GCM 密文落盘，主密码经 Argon2id 派生密钥。" />
+
+    <!-- 升级安装：先装新版本再删旧版本，用户数据在 %APPDATA%\TuGuan，不受影响 -->
+    <MajorUpgrade DowngradeErrorMessage="已安装更新版本的图管，请先卸载。" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="TuGuanIcon" SourceFile="installer\tuguan.ico" />
+    <Property Id="ARPPRODUCTICON" Value="TuGuanIcon" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/tengfeizero/TuGuanDesktop" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="TuGuan" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="AppShortcutFolder" Name="图管" />
+      </Directory>
+      <Directory Id="DesktopFolder" />
+    </Directory>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="12AB070E-6FE8-4FA0-844C-305EDC837650">
+        <File Id="TuGuanExe" Source="target\release\tuguan.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut"
+                    Directory="AppShortcutFolder"
+                    Name="图管"
+                    Description="信封加密的私密相册"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="TuGuanIcon"
+                    Advertise="yes" />
+          <Shortcut Id="DesktopShortcut"
+                    Directory="DesktopFolder"
+                    Name="图管"
+                    Description="信封加密的私密相册"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="TuGuanIcon"
+                    Advertise="yes" />
+        </File>
+      </Component>
+
+      <!-- 让卸载能从「应用和功能」里正常移除快捷方式和目录 -->
+      <Component Id="InstallFolderCleanup" Guid="28740B0B-8CA2-4E96-BB6D-A1087F274189">
+        <RegistryValue Root="HKLM"
+                       Key="Software\TuGuan\Desktop"
+                       Name="InstallDir"
+                       Type="string"
+                       Value="[INSTALLFOLDER]"
+                       KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" Directory="INSTALLFOLDER" />
+        <RemoveFolder Id="RemoveShortcutFolder" On="uninstall" Directory="AppShortcutFolder" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="Main" Title="图管" Level="1" AllowAbsent="no">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="InstallFolderCleanup" />
+    </Feature>
+  </Product>
+</Wix>

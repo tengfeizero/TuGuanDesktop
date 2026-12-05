@@ -29,6 +29,8 @@ pub enum Job {
     Failed(String),
     /// 一条普通提示（例如「已导出」）
     Notice(String),
+    /// 本机凭据（DPAPI）写入结果：`true` 表示已存好，`false` 附带失败原因
+    LocalKeySaved(bool, Option<String>),
 }
 
 pub type JobSender = Sender<Job>;

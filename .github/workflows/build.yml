@@ -22,7 +22,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test -p tg_core
+        run: cargo test --workspace
 
       - name: Build release
         run: cargo build --release --bin tuguan
@@ -32,4 +32,39 @@ jobs:
         with:
           name: tuguan-desktop-windows
           path: target/release/tuguan.exe
+          if-no-files-found: error
+
+      - name: Ensure WiX toolset
+        shell: pwsh
+        run: |
+          $wix = Join-Path ${env:ProgramFiles(x86)} "WiX Toolset v3.14\bin\candle.exe"
+          if (-not (Test-Path $wix)) {
+            $wix = Join-Path ${env:ProgramFiles(x86)} "WiX Toolset v3.11\bin\candle.exe"
+          }
+          if (Test-Path $wix) {
+            Write-Output "已安装 WiX: $wix"
+            Split-Path $wix | Out-File -FilePath $env:GITHUB_PATH -Append
+          } else {
+            choco install wixtoolset --no-progress -y
+            Get-ChildItem "${env:ProgramFiles(x86)}\WiX Toolset*" -Directory |
+              ForEach-Object { Join-Path $_.FullName "bin" | Out-File -FilePath $env:GITHUB_PATH -Append }
+          }
+
+      - name: Build MSI
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          Write-Output "版本号: $version"
+          New-Item -ItemType Directory -Force -Path obj, dist | Out-Null
+          candle -arch x64 -codepage:65001 "-dVersion=$version" installer\tuguan.wxs -o obj\
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          light -codepage:65001 -o dist\tuguan-desktop.msi obj\tuguan.wixobj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item dist\tuguan-desktop.msi | Format-List Name, Length
+
+      - name: Upload MSI
+        uses: actions/upload-artifact@v4
+        with:
+          name: tuguan-desktop-msi
+          path: dist/tuguan-desktop.msi
           if-no-files-found: error
