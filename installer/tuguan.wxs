@@ -7,16 +7,17 @@
 
   构建（在仓库根目录，先执行 cargo build 的 release 构建）：
     candle -arch x64 -dVersion=0.1.0 installer\tuguan.wxs -o obj\
-    light  -codepage:65001 -o dist\tuguan-desktop.msi obj\tuguan.wixobj
+    light  -o dist\tuguan-desktop.msi obj\tuguan.wixobj
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product
-      Id="*"
-      Name="图管 TuGuan"
-      Language="2052"
-      Version="$(var.Version)"
-      Manufacturer="tengfeizero"
-      UpgradeCode="CCB67EA6-102E-4280-8775-ECAA20131016">
+    <Product
+        Id="*"
+        Name="图管 TuGuan"
+        Language="2052"
+        Codepage="65001"
+        Version="$(var.Version)"
+        Manufacturer="tengfeizero"
+        UpgradeCode="CCB67EA6-102E-4280-8775-ECAA20131016">
 
     <Package
         InstallerVersion="500"

@@ -58,7 +58,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path obj, dist | Out-Null
           candle -arch x64 "-dVersion=$version" installer\tuguan.wxs -o obj\
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          light -codepage:65001 -o dist\tuguan-desktop.msi obj\tuguan.wixobj
+          light -o dist\tuguan-desktop.msi obj\tuguan.wixobj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item dist\tuguan-desktop.msi | Format-List Name, Length
 
