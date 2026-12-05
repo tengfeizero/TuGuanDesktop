@@ -114,7 +114,15 @@ pub fn spawn(tip: &str, ctx: egui::Context) -> Option<(TrayHandle, Receiver<Tray
 
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (msg_tx, msg_rx) = mpsc::channel();
-    let icon = super::hicon_from_rgba(&super::icon_rgba(32), 32).unwrap_or(0);
+    // 通知区按 SM_CXSMICON 显示（100% DPI 是 16px，150% 是 24px）。照这个尺寸
+    // 造 HICON，用的是预渲染并单独调过的小尺寸；给 32 让系统缩下去会把细节抹平。
+    let tray_size = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+            windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSMICON,
+        )
+    }
+    .clamp(16, 64) as u32;
+    let icon = super::hicon_from_rgba(&super::icon_rgba(tray_size), tray_size).unwrap_or(0);
     if icon == 0 {
         // HICON 没造出来的话通知区会留一个看不见的空位，比没人发现更糟
         log::error!("托盘图标 HICON 创建失败");
