@@ -1,6 +1,4 @@
-//! 加密容器：`TG01` + AES-256-GCM。
-//!
-//! 文件格式与 Android 端完全一致，未来两端可以互通：
+//! 旧版 `TG01` 容器：单个 IV + 整段 AES-256-GCM。
 //!
 //! ```text
 //! offset 0   magic  "TG01"        4 bytes
@@ -8,8 +6,8 @@
 //! offset 16  ciphertext + tag       n + 16 bytes
 //! ```
 //!
-//! 大文件不在这里做分块 GCM —— 图片一般在几十 MB 以内，一次性加解密更快、
-//! 更不容易出错。真正贵的是 Argon2 派生（只在解锁时做一次）。
+//! 写入一律走 [`crate::container`] 的 `TG02` 分块格式——音视频要随机访问，
+//! 整段 GCM 做不到。这里保留 `TG01` 的**读取**路径，老图库不用迁移。
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -117,13 +115,14 @@ pub fn decrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>, CryptoError> {
         .map_err(|_| CryptoError::Decrypt)
 }
 
-/// 判断文件是否是图管加密容器（只看魔数，不解密）。
+/// 判断文件是否是图管加密容器（`TG01` / `TG02` 都算，只看魔数，不解密）。
 pub fn is_container(path: &Path) -> bool {
     match fs::File::open(path) {
         Ok(mut f) => {
             use std::io::Read;
             let mut head = [0u8; 4];
-            f.read_exact(&mut head).is_ok() && head == MAGIC
+            f.read_exact(&mut head).is_ok()
+                && (head == MAGIC || head == crate::container::MAGIC_V2)
         }
         Err(_) => false,
     }
@@ -151,15 +150,18 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 读取并解密整个加密文件。
+/// 读取并解密整个加密文件（两种容器都认）。
 pub fn read_encrypted(key: &[u8], path: &Path) -> Result<Vec<u8>, CryptoError> {
     let raw = fs::read(path)?;
+    if raw.len() >= 4 && raw[..4] == crate::container::MAGIC_V2 {
+        return crate::container::open_all(key, path);
+    }
     decrypt(key, &raw)
 }
 
-/// 加密后原子写入目标路径。
+/// 加密后原子写入目标路径（写成 `TG02` 分块格式）。
 pub fn write_encrypted(key: &[u8], path: &Path, plain: &[u8]) -> Result<(), CryptoError> {
-    let sealed = encrypt(key, plain)?;
+    let sealed = crate::container::seal_bytes(key, plain)?;
     write_atomic(path, &sealed)?;
     Ok(())
 }

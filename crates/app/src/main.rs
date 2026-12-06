@@ -5,6 +5,7 @@
 
 mod app;
 mod jobs;
+mod media;
 mod theme;
 mod ui;
 mod win;

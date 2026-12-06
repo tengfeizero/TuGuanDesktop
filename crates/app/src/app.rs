@@ -4,8 +4,10 @@
 //! 主线程只做纹理上传和绘制。
 
 use crate::jobs::{self, Job, JobSender};
+use crate::media;
 use crate::theme;
 use crate::ui;
+use crate::ui::player::Player;
 use crate::ui::viewer::Viewer;
 use crate::win::tray::{self, TrayCmd, TrayHandle};
 use crate::win::{self, dpapi};
@@ -15,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tg_core::{Decoded, ImageMeta, Repository};
+use tg_core::{Decoded, MediaKind, MediaMeta, Repository};
 
 /// 窗口失焦多久后自动锁定：人走开、切到别的应用，屏幕还亮着。
 const AUTO_LOCK_UNFOCUSED: Duration = Duration::from_secs(3 * 60);
@@ -25,6 +27,10 @@ const AUTO_LOCK_IDLE: Duration = Duration::from_secs(10 * 60);
 const FREE_ATTEMPTS: u32 = 4;
 /// 退避上限。
 const MAX_LOCKOUT: Duration = Duration::from_secs(300);
+
+const IMAGE_EXT: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff"];
+const AUDIO_EXT: &[&str] = &["mp3", "wav", "flac", "m4a", "aac", "ogg", "opus", "wma", "aiff"];
+const VIDEO_EXT: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi", "3gp", "ts", "wmv"];
 
 /// 空闲锁定阈值。debug 下允许用环境变量压到几秒，方便验收这条链路。
 fn idle_limit() -> Duration {
@@ -64,6 +70,38 @@ fn lockout_delay(fails: u32) -> Option<Duration> {
     Some(Duration::from_secs(1u64 << step).min(MAX_LOCKOUT))
 }
 
+/// 图库顶部那四段：全部 / 图片 / 视频 / 音频。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Filter {
+    #[default]
+    All,
+    Image,
+    Video,
+    Audio,
+}
+
+impl Filter {
+    pub const ALL: [Filter; 4] = [Filter::All, Filter::Image, Filter::Video, Filter::Audio];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Image => "图片",
+            Self::Video => "视频",
+            Self::Audio => "音频",
+        }
+    }
+
+    pub fn accepts(self, kind: MediaKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Image => kind.is_image(),
+            Self::Video => kind.is_video(),
+            Self::Audio => kind.is_audio(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
     Setup,
@@ -96,16 +134,20 @@ pub struct App {
     pub blocked_until: Option<Instant>,
 
     // 图库
-    pub metas: Vec<ImageMeta>,
+    pub metas: Vec<MediaMeta>,
+    /// 顶部筛选
+    pub filter: Filter,
     pub thumbs: HashMap<String, egui::TextureHandle>,
     pub thumb_pending: HashSet<String>,
     pub import_progress: Option<(usize, usize)>,
     pub renaming: Option<(String, String)>,
-    pub deleting: Option<ImageMeta>,
+    pub deleting: Option<MediaMeta>,
     pub toast: Option<(String, Instant)>,
 
-    // 查看器
+    // 查看器（图片）
     pub viewer: Option<Viewer>,
+    // 播放页（音视频）
+    pub player: Option<Player>,
 
     // 自动锁定
     unfocused_since: Option<Instant>,
@@ -166,6 +208,7 @@ impl App {
             local_key,
             blocked_until: None,
             metas: Vec::new(),
+            filter: Filter::All,
             thumbs: HashMap::new(),
             thumb_pending: HashSet::new(),
             import_progress: None,
@@ -173,6 +216,7 @@ impl App {
             deleting: None,
             toast: None,
             viewer: None,
+            player: None,
             unfocused_since: None,
             last_input: Instant::now(),
             hwnd: None,
@@ -219,6 +263,8 @@ impl App {
         self.thumbs.clear();
         self.thumb_pending.clear();
         self.viewer = None;
+        // 播放器一 drop，Sink 就停，解密读取器与 DEK 副本一起清零
+        self.player = None;
         self.renaming = None;
         self.deleting = None;
         self.pw.clear();
@@ -420,13 +466,88 @@ impl App {
         });
     }
 
-    pub fn open_viewer(&mut self, meta: &ImageMeta) {
+    pub fn open_viewer(&mut self, meta: &MediaMeta) {
         let mut v = Viewer::new(meta);
         if let Some(tex) = self.thumbs.get(&meta.id) {
             v.set_preview(tex.clone());
         }
         self.viewer = Some(v);
         self.request_full(&meta.id);
+    }
+
+    /// 打开播放页。图片走 [`App::open_viewer`]，这里只接音视频。
+    pub fn open_player(&mut self, meta: &MediaMeta) {
+        if meta.kind.is_image() {
+            self.open_viewer(meta);
+            return;
+        }
+        self.viewer = None;
+        self.player = Some(Player::new(meta));
+        self.load_player(&meta.id);
+    }
+
+    /// 去拿解密读取器。拿到后在 `drain` 里建播放器——解密在主线程外做，
+    /// 建设备（音频输出 / MF 源）放在主线程（一次性几十毫秒，比跨线程搬
+    /// `Sink`、`IMFSourceReader` 稳）。
+    fn load_player(&mut self, id: &str) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        // 视频要两条读取器：画面一条、音轨一条
+        let count = self
+            .player
+            .as_ref()
+            .map(|p| if p.meta.kind.is_video() { 2 } else { 1 })
+            .unwrap_or(1);
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let id = id.to_owned();
+        jobs::spawn(ctx, move || {
+            let readers = match repo.lock() {
+                Ok(g) => {
+                    let mut out = Vec::with_capacity(count);
+                    let mut err = None;
+                    for _ in 0..count {
+                        match g.open_reader(&id) {
+                            Ok(r) => out.push(r),
+                            Err(e) => {
+                                err = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    match err {
+                        Some(e) => Err(e),
+                        None => Ok(out),
+                    }
+                }
+                Err(_) => Err("内部锁异常".to_string()),
+            };
+            let _ = tx.send(Job::ReaderOpened { id, readers });
+        });
+    }
+
+    /// 播放列表：同一类型的全部条目，按列表顺序。上下曲就在这里面走。
+    pub fn playlist_of(&self, kind: MediaKind) -> Vec<MediaMeta> {
+        self.metas.iter().filter(|m| m.kind == kind).cloned().collect()
+    }
+
+    /// 上一个 / 下一个。找不到就原地不动。
+    pub fn switch_player(&mut self, delta: i32) {
+        let Some(cur) = self.player.as_ref().map(|p| p.meta.clone()) else {
+            return;
+        };
+        let list = self.playlist_of(cur.kind);
+        let Some(pos) = list.iter().position(|m| m.id == cur.id) else {
+            return;
+        };
+        let target = pos as i32 + delta;
+        if target < 0 || target as usize >= list.len() {
+            return;
+        }
+        let next = list[target as usize].clone();
+        self.player = Some(Player::new(&next));
+        self.load_player(&next.id);
     }
 
     pub fn request_full(&mut self, id: &str) {
@@ -477,14 +598,18 @@ impl App {
             };
             let tx2 = tx.clone();
             let ctx2 = ctx.clone();
-            let result = guard.import(&paths, |done, total, meta| {
+            let result = guard.import_media(
+                &paths,
+                |path| media::probe(path, MediaKind::from_name(&path.to_string_lossy())),
+                |done, total, meta| {
                 let _ = tx2.send(Job::Progress {
                     done,
                     total,
                     meta: meta.cloned(),
                 });
                 ctx2.request_repaint();
-            });
+                },
+            );
             let metas = guard.list().to_vec();
             match result {
                 Ok(outcome) => {
@@ -559,7 +684,10 @@ impl App {
                 "图片",
                 &["jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff"],
             )
-            .set_title("选择要导入的图片")
+            .add_filter("音频", AUDIO_EXT)
+            .add_filter("视频", VIDEO_EXT)
+            .add_filter("全部支持的格式", &[IMAGE_EXT, AUDIO_EXT, VIDEO_EXT].concat())
+            .set_title("选择要导入的文件")
             .pick_files();
         if let Some(paths) = files {
             self.import_files(paths);
@@ -606,6 +734,52 @@ impl App {
                 }
                 Job::ThumbFailed(id) => {
                     self.thumb_pending.remove(&id);
+                }
+                Job::ReaderOpened { id, readers } => {
+                    let Some(player) = &mut self.player else { continue };
+                    // 换来换去时，迟到的旧结果直接丢
+                    if player.meta.id != id {
+                        continue;
+                    }
+                    let mut readers = match readers {
+                        Ok(v) => v,
+                        Err(e) => {
+                            player.error = Some(e);
+                            continue;
+                        }
+                    };
+                    if player.meta.kind.is_video() {
+                        let audio_reader = if readers.len() > 1 { readers.pop() } else { None };
+                        let video_reader = readers.pop();
+                        if let Some(vr) = video_reader {
+                            let len = vr.len();
+                            match media::video::VideoPlayer::open(
+                                Box::new(vr),
+                                len,
+                                audio_reader,
+                                player.meta.duration_ms,
+                                player.meta.duration_ms,
+                                &player.meta.name,
+                            ) {
+                                Ok(v) => {
+                                    player.silent_hint = v.silent_reason.clone();
+                                    player.video = Some(v);
+                                    player.error = None;
+                                }
+                                Err(e) => player.error = Some(e),
+                            }
+                        }
+                    } else if let Some(r) = readers.pop() {
+                        match media::audio::AudioPlayer::open(r, player.meta.duration_ms) {
+                            Ok(audio) => {
+                                audio.play();
+                                player.audio = Some(audio);
+                                player.error = None;
+                            }
+                            Err(e) => player.error = Some(e),
+                        }
+                    }
+                    self.ctx.request_repaint();
                 }
                 Job::Full { id, decoded } => {
                     if let Some(v) = &mut self.viewer {
@@ -822,6 +996,8 @@ impl eframe::App for App {
             Screen::Gallery => {
                 if self.viewer.is_some() {
                     ui::viewer::show(self, ui);
+                } else if self.player.is_some() {
+                    ui::player::show(self, ui);
                 } else {
                     ui::gallery::show(self, ui);
                 }

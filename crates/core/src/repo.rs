@@ -1,21 +1,26 @@
-//! 加密仓库：图片导入后立刻以 `TG01` 容器落盘，原图从磁盘删除。
+//! 加密仓库：导入后立刻以 `TG02` 分块容器落盘，源文件从磁盘删除。
 //!
 //! 目录布局（`root` 由调用方决定，例如 `%APPDATA%/TuGuan`）：
 //!
 //! ```text
 //! root/
 //! ├── keyring.json          # KEK 包裹的 DEK（明文 JSON，但里面的 DEK 是密文）
-//! ├── metadata.json         # 图库元数据，整体 TG01 加密
-//! ├── images/<id>.img       # 原图密文
+//! ├── metadata.json         # 图库元数据，整体加密
+//! ├── images/<id>.img       # 原图 / 原音视频密文
 //! └── thumbs/<id>.jpg       # 缩略图密文（内容其实是 JPEG）
 //! ```
+//!
+//! 音视频的「能不能解码」「多长」「首帧长什么样」属于平台能力（Windows 侧走
+//! Media Foundation，音频侧走解码库），所以由调用方探测好之后以 [`Probe`]
+//! 传进来。这一层只管加密落盘与元数据，保持纯逻辑、可单测。
 
+use crate::container::{self, BlockReader};
 use crate::crypto::{self, KEY_LEN};
 use crate::error::{Error, Result};
-use crate::meta::ImageMeta;
+use crate::meta::{MediaKind, MediaMeta};
 use crate::vault::{now_ms, Vault};
 use std::fs;
-use std::io::Cursor;
+use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
 
 pub const IMAGES_DIR: &str = "images";
@@ -31,6 +36,18 @@ pub struct Decoded {
     pub rgba: Vec<u8>,
 }
 
+/// 导入前的探测结果（由调用方提供）。
+#[derive(Debug, Clone, Default)]
+pub struct Probe {
+    pub kind: MediaKind,
+    pub width: u32,
+    pub height: u32,
+    /// 毫秒
+    pub duration_ms: u64,
+    /// 缩略图 JPEG。音频取内嵌封面，视频取首帧；取不到就留空。
+    pub thumb_jpeg: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Default)]
 pub struct ImportOutcome {
     pub imported: usize,
@@ -40,16 +57,21 @@ pub struct ImportOutcome {
     pub not_deleted: Vec<String>,
     /// (文件名, 失败原因)
     pub failed: Vec<(String, String)>,
+    /// 被拒收的文件名与原因（解不了、格式不认），原文件保留
+    pub rejected: Vec<(String, String)>,
 }
 
 impl ImportOutcome {
     pub fn summary(&self) -> String {
-        let mut s = format!("已导入 {} 张，删除原文件 {} 张", self.imported, self.deleted);
+        let mut s = format!("已导入 {} 个，删除原文件 {} 个", self.imported, self.deleted);
         if !self.not_deleted.is_empty() {
-            s.push_str(&format!("；{} 张原文件未能删除", self.not_deleted.len()));
+            s.push_str(&format!("；{} 个原文件未能删除", self.not_deleted.len()));
         }
         if !self.failed.is_empty() {
-            s.push_str(&format!("；{} 张失败", self.failed.len()));
+            s.push_str(&format!("；{} 个失败", self.failed.len()));
+        }
+        if !self.rejected.is_empty() {
+            s.push_str(&format!("；{} 个被拒收", self.rejected.len()));
         }
         s
     }
@@ -58,7 +80,7 @@ impl ImportOutcome {
 pub struct Repository {
     root: PathBuf,
     vault: Vault,
-    metas: Vec<ImageMeta>,
+    metas: Vec<MediaMeta>,
 }
 
 impl Repository {
@@ -149,7 +171,7 @@ impl Repository {
         self.vault.is_unlocked()
     }
 
-    pub fn list(&self) -> &[ImageMeta] {
+    pub fn list(&self) -> &[MediaMeta] {
         &self.metas
     }
 
@@ -177,14 +199,20 @@ impl Repository {
         self.root.join(META_FILE)
     }
 
-    fn load_meta(&self) -> Result<Vec<ImageMeta>> {
+    fn load_meta(&self) -> Result<Vec<MediaMeta>> {
         let dek = self.dek()?;
         let path = self.meta_path();
         if !path.is_file() {
             return Ok(Vec::new());
         }
         let plain = crypto::read_encrypted(dek, &path)?;
-        let mut metas: Vec<ImageMeta> = serde_json::from_slice(&plain)?;
+        let mut metas: Vec<MediaMeta> = serde_json::from_slice(&plain)?;
+        // 旧数据可能没有 kind，按文件名补齐，省得整库都显示成图片
+        for m in &mut metas {
+            if m.kind.is_image() && MediaKind::from_name(&m.name) != MediaKind::Image {
+                m.kind = MediaKind::from_name(&m.name);
+            }
+        }
         metas.sort_by_key(|m| std::cmp::Reverse(m.added_at));
         Ok(metas)
     }
@@ -198,38 +226,52 @@ impl Repository {
 
     // ---------- 导入 ----------
 
-    /// 导入一批文件。`on_progress(已完成数, 总数, 刚导入的那条)` 在每张处理完后调用。
-    pub fn import<F>(&mut self, paths: &[PathBuf], mut on_progress: F) -> Result<ImportOutcome>
+    /// 导入一批图片。`on_progress(已完成数, 总数, 刚导入的那条)` 在每张处理完后调用。
+    ///
+    /// 音视频请走 [`Repository::import_media`]：它们的解码能力要靠平台探测，
+    /// 这里没有那个信息，会明确拒收。
+    pub fn import<F>(&mut self, paths: &[PathBuf], on_progress: F) -> Result<ImportOutcome>
     where
-        F: FnMut(usize, usize, Option<&ImageMeta>),
+        F: FnMut(usize, usize, Option<&MediaMeta>),
+    {
+        self.import_media(paths, |_path| Err(Error::Other("需要先探测解码能力".into())), on_progress)
+    }
+
+    /// 导入一批任意媒体。`probe` 对音视频返回探测结果；图片不需要探测，直接走
+    /// 内置解码（尺寸与缩略图都在这一层算）。
+    pub fn import_media<P, F>(
+        &mut self,
+        paths: &[PathBuf],
+        mut probe: P,
+        mut on_progress: F,
+    ) -> Result<ImportOutcome>
+    where
+        P: FnMut(&Path) -> Result<Probe>,
+        F: FnMut(usize, usize, Option<&MediaMeta>),
     {
         self.dek()?;
         let total = paths.len();
         let mut out = ImportOutcome::default();
 
         for (i, path) in paths.iter().enumerate() {
-            match self.import_one(path) {
+            match self.import_one(path, &mut probe) {
                 Ok(meta) => {
                     out.imported += 1;
                     // 「移动」语义：导入成功后原件必须消失，否则隐私就是假的
                     match fs::remove_file(path) {
                         Ok(_) => out.deleted += 1,
-                        Err(_) => out.not_deleted.push(
-                            path.file_name()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_default(),
-                        ),
+                        Err(_) => out.not_deleted.push(file_name_of(path)),
                     }
                     self.metas.insert(0, meta.clone());
                     on_progress(i + 1, total, Some(&meta));
                 }
+                // 解不了的文件不是「失败」，是拒收：原文件必须留着，别把人家的东西弄丢
+                Err(e @ Error::UnsupportedFormat(_)) | Err(e @ Error::Decode(_)) => {
+                    out.rejected.push((file_name_of(path), e.to_string()));
+                    on_progress(i + 1, total, None);
+                }
                 Err(e) => {
-                    out.failed.push((
-                        path.file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_default(),
-                        e.to_string(),
-                    ));
+                    out.failed.push((file_name_of(path), e.to_string()));
                     on_progress(i + 1, total, None);
                 }
             }
@@ -241,38 +283,61 @@ impl Repository {
         Ok(out)
     }
 
-    fn import_one(&mut self, path: &Path) -> Result<ImageMeta> {
-        let bytes = fs::read(path)?;
-        if bytes.is_empty() {
+    fn import_one<P>(&mut self, path: &Path, probe: &mut P) -> Result<MediaMeta>
+    where
+        P: FnMut(&Path) -> Result<Probe>,
+    {
+        let size = fs::metadata(path)?.len();
+        if size == 0 {
             return Err(Error::Other("文件内容为空".into()));
         }
 
+        let name = file_name_of(path);
+        let kind = MediaKind::from_name(&name);
+        let (width, height, duration_ms, thumb_jpeg) = match kind {
+            MediaKind::Image => self.inspect_image(path)?,
+            other => {
+                let p = probe(path)?;
+                if p.kind != other {
+                    return Err(Error::UnsupportedFormat(format!(
+                        "探测结果是{}，与扩展名不符",
+                        p.kind.label()
+                    )));
+                }
+                (p.width, p.height, p.duration_ms, p.thumb_jpeg)
+            }
+        };
+
+        let id = crypto::random_hex(16)?;
+        // 流式加密：一条 500 MB 的视频不该在内存里凑出整份密文
+        let dek = self.dek()?.to_owned();
+        container::encrypt_file(&dek, path, &self.image_path(&id))?;
+        if let Some(thumb) = thumb_jpeg {
+            crypto::write_encrypted(&dek, &self.thumb_path(&id), &thumb)?;
+        }
+
+        Ok(MediaMeta {
+            id,
+            name,
+            size,
+            added_at: now_ms(),
+            kind,
+            width,
+            height,
+            duration_ms,
+        })
+    }
+
+    /// 图片：读一次拿尺寸，顺手做缩略图。图片体量可控，这里整份解进内存。
+    fn inspect_image(&self, path: &Path) -> Result<(u32, u32, u64, Option<Vec<u8>>)> {
+        let bytes = fs::read(path)?;
         let format = image::guess_format(&bytes)
             .map_err(|e| Error::UnsupportedFormat(format!("{}（{e}）", path.display())))?;
         let (width, height) = image::ImageReader::with_format(Cursor::new(&bytes), format)
             .into_dimensions()
             .map_err(|e| Error::Decode(e.to_string()))?;
-
-        let thumb_jpeg = make_thumbnail(&bytes)?;
-        let id = crypto::random_hex(16)?;
-        let dek = self.dek()?.to_owned();
-
-        crypto::write_encrypted(&dek, &self.image_path(&id), &bytes)?;
-        crypto::write_encrypted(&dek, &self.thumb_path(&id), &thumb_jpeg)?;
-
-        let name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| format!("{id}.img"));
-
-        Ok(ImageMeta {
-            id,
-            name,
-            size: bytes.len() as u64,
-            added_at: now_ms(),
-            width,
-            height,
-        })
+        let thumb = make_thumbnail(&bytes)?;
+        Ok((width, height, 0, Some(thumb)))
     }
 
     // ---------- 读取 ----------
@@ -287,7 +352,7 @@ impl Repository {
         Ok(crypto::read_encrypted(dek, &path)?)
     }
 
-    /// 读出原图字节（已解密）。
+    /// 读出原文件字节（已解密）。只用于本来就要整份内容的场合，例如图片解码。
     pub fn load_original_bytes(&self, id: &str) -> Result<Vec<u8>> {
         let dek = self.dek()?;
         let path = self.image_path(id);
@@ -297,13 +362,44 @@ impl Repository {
         Ok(crypto::read_encrypted(dek, &path)?)
     }
 
+    /// 打开随机访问读取器，交给解码器用。音视频播放走这条路，磁盘上不出现明文。
+    pub fn open_reader(&self, id: &str) -> Result<BlockReader> {
+        let dek = self.dek()?;
+        let path = self.image_path(id);
+        if !path.is_file() {
+            return Err(Error::NotFound);
+        }
+        BlockReader::open(&path, dek).map_err(Error::from)
+    }
+
+    /// 取一条记录（播放页要用它的大小时长名字）。
+    pub fn meta_of(&self, id: &str) -> Option<&MediaMeta> {
+        self.metas.iter().find(|m| m.id == id)
+    }
+
+    /// 导出一份明文副本。逐块流式写出，大视频不会把内存吃满。
     pub fn export(&self, id: &str, dest: &Path) -> Result<()> {
-        let bytes = self.load_original_bytes(id)?;
-        crypto::write_atomic(dest, &bytes)?;
+        let mut reader = self.open_reader(id)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let part = dest.with_extension(format!(
+            "{}.part",
+            dest.extension().and_then(|e| e.to_str()).unwrap_or("dat")
+        ));
+        let mut out = fs::File::create(&part)?;
+        io::copy(&mut reader, &mut out)?;
+        out.flush()?;
+        out.sync_all()?;
+        drop(out);
+        if dest.exists() {
+            let _ = fs::remove_file(dest);
+        }
+        fs::rename(&part, dest)?;
         Ok(())
     }
 
-    /// 删除一张图（密文 + 缩略图 + 元数据）。
+    /// 删除一条记录（密文 + 缩略图 + 元数据）。
     pub fn delete(&mut self, id: &str) -> Result<()> {
         let _ = fs::remove_file(self.image_path(id));
         let _ = fs::remove_file(self.thumb_path(id));
@@ -329,6 +425,12 @@ impl Repository {
     }
 }
 
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
 /// 把任意支持格式解码成 RGBA8888，供 UI 上传纹理。
 pub fn decode_rgba(bytes: &[u8]) -> Result<Decoded> {
     let img = image::load_from_memory(bytes).map_err(|e| Error::Decode(e.to_string()))?;
@@ -338,6 +440,12 @@ pub fn decode_rgba(bytes: &[u8]) -> Result<Decoded> {
         height: rgba.height(),
         rgba: rgba.into_raw(),
     })
+}
+
+/// 把任意图片字节（包括音频文件里的内嵌封面）转成 `THUMB_MAX` 边长的 JPEG。
+/// 音频探测在 app 侧跑，拿到的封面格式不定（PNG / BMP 都见过），统一在这里转。
+pub fn thumbnail_jpeg(bytes: &[u8]) -> Result<Vec<u8>> {
+    make_thumbnail(bytes)
 }
 
 fn make_thumbnail(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -407,13 +515,85 @@ mod tests {
         assert_eq!(original, sample_png());
         assert!(!repo.load_thumb_bytes(&meta.id).unwrap().is_empty());
 
-        // 密文落盘，磁盘上不应出现 PNG 魔数
+        // 密文落盘，磁盘上不应出现 PNG 魔数，且必须是新的 TG02 容器
         let raw = fs::read(root.join(IMAGES_DIR).join(format!("{}.img", meta.id))).unwrap();
-        assert_eq!(&raw[..4], &crypto::MAGIC);
+        assert_eq!(&raw[..4], &container::MAGIC_V2);
 
         repo.rename(&meta.id, "新名字.jpg").unwrap();
         assert_eq!(repo.list()[0].name, "新名字.jpg");
         repo.delete(&meta.id).unwrap();
+        assert!(repo.list().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audio_import_uses_probe_and_keeps_reader_random_access() {
+        let root = temp_root("audio");
+        let src = root.join("in").join("clip.wav");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        // 内容不重要（探测结果由外部给），但要有多个块，才能验证随机访问
+        fs::write(&src, vec![0x5Au8; container::DEFAULT_BLOCK as usize + 4096]).unwrap();
+
+        let mut repo = Repository::init(&root, "password123").unwrap();
+        let outcome = repo
+            .import_media(
+                std::slice::from_ref(&src),
+                |_p| {
+                    Ok(Probe {
+                        kind: MediaKind::Audio,
+                        width: 0,
+                        height: 0,
+                        duration_ms: 187_000,
+                        thumb_jpeg: None,
+                    })
+                },
+                |_, _, _| {},
+            )
+            .unwrap();
+
+        assert_eq!(outcome.imported, 1, "{}", outcome.summary());
+        let meta = repo.list()[0].clone();
+        assert_eq!(meta.kind, MediaKind::Audio);
+        assert_eq!(meta.duration_ms, 187_000);
+        // 副标题里要有大小、时长、导入时间三段的顺序
+        assert!(
+            meta.subtitle().starts_with("1.0 MB · 3:07 · "),
+            "副标题格式不对：{}",
+            meta.subtitle()
+        );
+
+        // 读取器能跨块读，且内容与原文一致
+        let mut reader = repo.open_reader(&meta.id).unwrap();
+        let mut buf = vec![0u8; container::DEFAULT_BLOCK as usize + 4096];
+        std::io::Read::read_exact(&mut reader, &mut buf).unwrap();
+        assert!(buf.iter().all(|b| *b == 0x5A));
+
+        // 导出也是明文、逐块写出
+        let dest = root.join("out").join("clip.wav");
+        repo.export(&meta.id, &dest).unwrap();
+        assert_eq!(fs::metadata(&dest).unwrap().len(), buf.len() as u64);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undecodable_media_is_rejected_and_source_kept() {
+        let root = temp_root("reject");
+        let src = root.join("in").join("fake.mp4");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, b"this is not really a video").unwrap();
+
+        let mut repo = Repository::init(&root, "password123").unwrap();
+        let outcome = repo
+            .import_media(
+                std::slice::from_ref(&src),
+                |_p| Err(Error::UnsupportedFormat("没有可用的解码器".into())),
+                |_, _, _| {},
+            )
+            .unwrap();
+
+        assert_eq!(outcome.imported, 0);
+        assert_eq!(outcome.rejected.len(), 1);
+        assert!(src.exists(), "拒收的文件不能删");
         assert!(repo.list().is_empty());
         let _ = fs::remove_dir_all(&root);
     }

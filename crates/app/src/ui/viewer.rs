@@ -8,7 +8,7 @@ use eframe::egui;
 use egui::{Color32, Pos2, Rect, Sense, Vec2};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tg_core::{Decoded, ImageMeta};
+use tg_core::{Decoded, MediaMeta};
 
 const TILE_TARGET: u32 = 2048;
 const MAX_TILES: usize = 48;
@@ -33,7 +33,7 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    pub fn new(meta: &ImageMeta) -> Self {
+    pub fn new(meta: &MediaMeta) -> Self {
         Self {
             id: meta.id.clone(),
             name: meta.name.clone(),
