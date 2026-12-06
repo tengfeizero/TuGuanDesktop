@@ -1058,7 +1058,17 @@ mod imp {
 
             assert!(frames >= 20, "1.5 秒只解出 {frames} 帧，说明解码没跑起来");
             assert!(changed, "画面一直没变，卡在第一帧");
-            assert_eq!(player.silent_reason, None, "音轨应当是能播的");
+            // CI 机器常没有声卡：有输出设备就必须出声；没有设备时允许静音降级，
+            // 但降级原因必须是「设备」而不是「音轨解不出来」
+            if rodio::OutputStream::try_default().is_ok() {
+                assert_eq!(player.silent_reason, None, "音轨应当是能播的");
+            } else {
+                let why = player.silent_reason.as_deref().unwrap_or("");
+                assert!(
+                    why.contains("音频设备"),
+                    "没有声卡时应当以设备原因静音，实际：{why:?}"
+                );
+            }
         }
     }
 }

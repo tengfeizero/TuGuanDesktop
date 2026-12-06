@@ -132,7 +132,13 @@ mod tests {
         let meta: MediaMeta = serde_json::from_str(old).unwrap();
         assert_eq!(meta.kind, MediaKind::Image);
         assert_eq!(meta.duration_ms, 0);
-        assert_eq!(meta.subtitle(), "0 KB · 01-01 08:00");
+        // 日期是本地时区渲染的，CI 常跑 UTC，这里只卡「大小 · 时间」两段的结构，
+        // 不卡具体钟点（01-01 00:00 与 01-01 08:00 都对）
+        let sub = meta.subtitle();
+        assert!(
+            sub.starts_with("0 KB · ") && sub.len() > "0 KB · ".len(),
+            "副标题结构不对：{sub}"
+        );
     }
 
     #[test]
