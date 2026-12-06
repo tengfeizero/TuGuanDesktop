@@ -60,11 +60,11 @@ unsafe fn build(path: &str, with_audio: bool) -> Result<()> {
     )?;
 
     // —— 视频流 ——
-    let out_v: IMFMediaType = MFCreateVideoType(MFVideoFormat_H264, W, H, FPS)?;
+    let out_v: IMFMediaType = make_video_type(MFVideoFormat_H264, W, H, FPS)?;
     let vstream = writer.AddStream(&out_v)?;
 
-    let in_v: IMFMediaType = MFCreateVideoType(MFVideoFormat_RGB32, W, H, FPS)?;
-    // 主要类型必须是 Video（MFCreateVideoType 里已经设了），输入用未压缩 RGB32
+    let in_v: IMFMediaType = make_video_type(MFVideoFormat_RGB32, W, H, FPS)?;
+    // 主要类型必须是 Video（make_video_type 里已经设了），输入用未压缩 RGB32
     writer.SetInputMediaType(vstream, &in_v, None)?;
 
     // —— 音频流（可选）——
@@ -144,7 +144,7 @@ unsafe fn paint(i: u32, total: u32) -> Vec<u8> {
     for y in 0..H {
         for x in 0..W {
             let o = (((H - 1 - y) * W + x) * 4) as usize;
-            let in_box = x >= x0 && x < x0 + 40 && y >= H / 2 - 20 && y < H / 2 + 20;
+            let in_box = (x0..x0 + 40).contains(&x) && (H / 2 - 20..H / 2 + 20).contains(&y);
             // 底色做成渐变，一眼能看出有没有花屏
             let base = (x * 255 / W) as u8 / 2;
             let (b, g, r) = if in_box {
@@ -176,7 +176,7 @@ unsafe fn make_sample(data: &[u8], time: i64, dur: i64) -> Result<IMFSample> {
     Ok(sample)
 }
 
-unsafe fn MFCreateVideoType(
+unsafe fn make_video_type(
     subtype: windows::core::GUID,
     w: u32,
     h: u32,
