@@ -647,6 +647,41 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn set_password_rewraps_dek_and_rejects_the_old_one() {
+        let root = temp_root("repw");
+        let src = root.join("in").join("d.png");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, sample_png()).unwrap();
+
+        let mut repo = Repository::init(&root, "password123").unwrap();
+        repo.import(std::slice::from_ref(&src), |_, _, _| {}).unwrap();
+        let id = repo.list()[0].id.clone();
+        let dek_before = *repo.dek().unwrap();
+
+        repo.set_password("password123", "newpassword456").unwrap();
+        // DEK 不变，图库文件才不用重加密
+        assert_eq!(*repo.dek().unwrap(), dek_before);
+        drop(repo);
+
+        // 重新打开：旧密码必须失效，新密码能解开且数据完好
+        let mut repo = Repository::open(&root).unwrap();
+        assert!(matches!(
+            repo.unlock("password123"),
+            Err(Error::WrongPassword)
+        ));
+        repo.unlock("newpassword456").unwrap();
+        assert_eq!(repo.load_original_bytes(&id).unwrap(), sample_png());
+
+        // 旧密码不对就改不了，且不动已解开的状态
+        assert!(matches!(
+            repo.set_password("wrongpassword1", "another456xx"),
+            Err(Error::WrongPassword)
+        ));
+        assert!(repo.is_unlocked());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// 4x4 的红色 PNG，内联生成，避免测试依赖外部素材。
     fn sample_png() -> Vec<u8> {
         let img = image::RgbaImage::from_fn(4, 4, |_, _| image::Rgba([200, 30, 40, 255]));

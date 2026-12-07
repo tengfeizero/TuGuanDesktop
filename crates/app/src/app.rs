@@ -142,6 +142,8 @@ pub struct App {
     pub import_progress: Option<(usize, usize)>,
     pub renaming: Option<(String, String)>,
     pub deleting: Option<MediaMeta>,
+    /// 「修改主密码」对话框
+    pub changing_pw: Option<PwChange>,
     pub toast: Option<(String, Instant)>,
 
     // 查看器（图片）
@@ -165,6 +167,34 @@ pub struct App {
     hidden: bool,
     /// 允许真正退出（用户点了退出，或托盘不可用时的兜底）
     allow_close: bool,
+}
+
+/// 「修改主密码」对话框的状态。关闭时记得 `clear()`，别把明文留在内存里。
+pub struct PwChange {
+    pub old: String,
+    pub new1: String,
+    pub new2: String,
+    pub error: Option<String>,
+    pub busy: bool,
+}
+
+impl PwChange {
+    fn new() -> Self {
+        Self {
+            old: String::new(),
+            new1: String::new(),
+            new2: String::new(),
+            error: None,
+            busy: false,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.old.clear();
+        self.new1.clear();
+        self.new2.clear();
+        self.error = None;
+    }
 }
 
 impl App {
@@ -214,6 +244,7 @@ impl App {
             import_progress: None,
             renaming: None,
             deleting: None,
+            changing_pw: None,
             toast: None,
             viewer: None,
             player: None,
@@ -267,6 +298,8 @@ impl App {
         self.player = None;
         self.renaming = None;
         self.deleting = None;
+        // 对话框里存着明文密码，锁定时必须一起清掉
+        self.changing_pw = None;
         self.pw.clear();
         self.auth_error = None;
         self.focus_pw = true;
@@ -435,6 +468,61 @@ impl App {
             Err(e) => {
                 let _ = tx.send(Job::Failed(e.to_string()));
             }
+        });
+    }
+
+    /// 打开「修改主密码」对话框。
+    pub fn open_password_dialog(&mut self) {
+        self.changing_pw = Some(PwChange::new());
+    }
+
+    /// 修改主密码：后台验证旧密码并重新包裹 DEK，图库文件一个字节都不动。
+    pub fn submit_change_password(&mut self) {
+        let Some(dlg) = &mut self.changing_pw else {
+            return;
+        };
+        if dlg.busy {
+            return;
+        }
+        let old = dlg.old.clone();
+        let new1 = dlg.new1.clone();
+        let new2 = dlg.new2.clone();
+
+        if old.is_empty() {
+            dlg.error = Some("请先输入当前主密码".into());
+            return;
+        }
+        if new1.chars().count() < tg_core::MIN_PASSWORD_LEN {
+            dlg.error = Some(format!("新密码至少 {} 位", tg_core::MIN_PASSWORD_LEN));
+            return;
+        }
+        if new1 != new2 {
+            dlg.error = Some("两次输入的新密码不一致".into());
+            return;
+        }
+        if new1 == old {
+            dlg.error = Some("新密码和当前密码一样，不用改".into());
+            return;
+        }
+        dlg.error = None;
+        dlg.busy = true;
+
+        let repo = match &self.repo {
+            Some(r) => r.clone(),
+            None => return,
+        };
+        let ctx = self.ctx.clone();
+        let tx = self.tx.clone();
+
+        jobs::spawn(ctx, move || {
+            let mut guard = match repo.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            let res = guard
+                .set_password(&old, &new1)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Job::PasswordChanged(res));
         });
     }
 
@@ -838,6 +926,21 @@ impl App {
                 Job::Notice(msg) => {
                     self.notify(msg);
                 }
+                Job::PasswordChanged(res) => match res {
+                    Ok(()) => {
+                        if let Some(dlg) = &mut self.changing_pw {
+                            dlg.clear();
+                        }
+                        self.changing_pw = None;
+                        self.notify("主密码已修改，下次解锁用新密码");
+                    }
+                    Err(e) => {
+                        if let Some(dlg) = &mut self.changing_pw {
+                            dlg.busy = false;
+                            dlg.error = Some(e);
+                        }
+                    }
+                },
                 Job::LocalKeySaved(ok, err) => {
                     if ok {
                         self.local_key = true;

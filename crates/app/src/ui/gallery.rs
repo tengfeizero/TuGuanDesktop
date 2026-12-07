@@ -1,5 +1,6 @@
 use crate::app::{App, Filter};
 use crate::theme;
+use crate::ui::widgets;
 use eframe::egui;
 use egui::{Color32, Pos2, Rect, RichText, Vec2};
 use tg_core::{format_duration, MediaMeta};
@@ -42,6 +43,13 @@ fn top_bar(app: &mut App, ui: &mut egui::Ui) {
                         .clicked()
                     {
                         app.lock_now(None);
+                    }
+                    ui.add_space(8.0);
+                    if ui
+                        .add_sized([84.0, 32.0], theme::ghost_button("改密码"))
+                        .clicked()
+                    {
+                        app.open_password_dialog();
                     }
                     ui.add_space(8.0);
                     if ui
@@ -323,6 +331,92 @@ fn empty_state(app: &mut App, ui: &mut egui::Ui, library_empty: bool) {
 fn dialogs(app: &mut App, ctx: &egui::Context) {
     rename_dialog(app, ctx);
     delete_dialog(app, ctx);
+    change_password_dialog(app, ctx);
+}
+
+/// 修改主密码：验证旧密码 → 新 salt 派生 KEK → 只重新包裹 DEK。
+/// 图库文件一个字节都不动，所以再大的图库也是秒级。
+fn change_password_dialog(app: &mut App, ctx: &egui::Context) {
+    if app.changing_pw.is_none() {
+        return;
+    }
+    let mut close = false;
+    let mut submit = false;
+
+    egui::Window::new("修改主密码")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(320.0);
+            let dlg = app.changing_pw.as_mut().expect("上面判过存在");
+
+            ui.label(
+                egui::RichText::new("只重新包裹数据密钥，图库文件不动。本机免密凭据不受影响。")
+                    .size(12.0)
+                    .color(theme::TEXT2),
+            );
+            ui.add_space(12.0);
+
+            widgets::caption(ui, "当前主密码");
+            let r0 = widgets::field(ui, 320.0, &mut dlg.old, "现在的主密码", "pw-old", true);
+            ui.add_space(10.0);
+            widgets::caption(ui, "新密码");
+            let r1 = widgets::field(
+                ui,
+                320.0,
+                &mut dlg.new1,
+                &format!("至少 {} 位，建议 12 位以上", tg_core::MIN_PASSWORD_LEN),
+                "pw-new1",
+                true,
+            );
+            ui.add_space(10.0);
+            widgets::caption(ui, "再输一次新密码");
+            let r2 = widgets::field(ui, 320.0, &mut dlg.new2, "确认新密码", "pw-new2", true);
+
+            if let Some(err) = &dlg.error {
+                ui.add_space(8.0);
+                widgets::error_line(ui, err);
+            }
+
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && (r0.has_focus() || r1.has_focus() || r2.has_focus());
+
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!dlg.busy, theme::ghost_button("取消"))
+                    .clicked()
+                {
+                    close = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if dlg.busy { "正在修改…" } else { "修改" };
+                    if ui
+                        .add_enabled(!dlg.busy, theme::primary_button(label))
+                        .clicked()
+                    {
+                        submit = true;
+                    }
+                });
+            });
+
+            if enter && !dlg.busy {
+                submit = true;
+            }
+        });
+
+    if close {
+        let busy = app.changing_pw.as_ref().is_some_and(|d| d.busy);
+        if !busy {
+            if let Some(dlg) = &mut app.changing_pw {
+                dlg.clear();
+            }
+            app.changing_pw = None;
+        }
+    } else if submit {
+        app.submit_change_password();
+    }
 }
 
 fn rename_dialog(app: &mut App, ctx: &egui::Context) {

@@ -37,6 +37,8 @@ pub enum Job {
     Notice(String),
     /// 本机凭据（DPAPI）写入结果：`true` 表示已存好，`false` 附带失败原因
     LocalKeySaved(bool, Option<String>),
+    /// 修改主密码的结果。失败时把原因留在对话框里，不走 toast。
+    PasswordChanged(std::result::Result<(), String>),
 }
 
 pub type JobSender = Sender<Job>;
