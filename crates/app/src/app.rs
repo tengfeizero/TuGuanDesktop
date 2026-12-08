@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tg_core::{Decoded, MediaKind, MediaMeta, Repository};
+use tg_core::{Decoded, MediaFolder, MediaKind, MediaMeta, Repository};
 
 /// 窗口失焦多久后自动锁定：人走开、切到别的应用，屏幕还亮着。
 const AUTO_LOCK_UNFOCUSED: Duration = Duration::from_secs(3 * 60);
@@ -70,34 +70,39 @@ fn lockout_delay(fails: u32) -> Option<Duration> {
     Some(Duration::from_secs(1u64 << step).min(MAX_LOCKOUT))
 }
 
-/// 图库顶部那四段：全部 / 图片 / 视频 / 音频。
+/// 图库顶部那三段：图片 / 音频 / 视频。进入主界面默认「图片」。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Filter {
     #[default]
-    All,
     Image,
-    Video,
     Audio,
+    Video,
 }
 
 impl Filter {
-    pub const ALL: [Filter; 4] = [Filter::All, Filter::Image, Filter::Video, Filter::Audio];
+    pub const ALL: [Filter; 3] = [Filter::Image, Filter::Audio, Filter::Video];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "全部",
             Self::Image => "图片",
-            Self::Video => "视频",
             Self::Audio => "音频",
+            Self::Video => "视频",
         }
     }
 
     pub fn accepts(self, kind: MediaKind) -> bool {
         match self {
-            Self::All => true,
             Self::Image => kind.is_image(),
-            Self::Video => kind.is_video(),
             Self::Audio => kind.is_audio(),
+            Self::Video => kind.is_video(),
+        }
+    }
+
+    pub fn to_kind(self) -> MediaKind {
+        match self {
+            Self::Image => MediaKind::Image,
+            Self::Audio => MediaKind::Audio,
+            Self::Video => MediaKind::Video,
         }
     }
 }
@@ -135,8 +140,11 @@ pub struct App {
 
     // 图库
     pub metas: Vec<MediaMeta>,
+    pub folders: Vec<MediaFolder>,
     /// 顶部筛选
     pub filter: Filter,
+    /// 当前进入的文件夹；`None` 表示该分类下的「未归类」根层
+    pub open_folder_id: Option<String>,
     pub thumbs: HashMap<String, egui::TextureHandle>,
     pub thumb_pending: HashSet<String>,
     pub import_progress: Option<(usize, usize)>,
@@ -145,6 +153,15 @@ pub struct App {
     /// 「修改主密码」对话框
     pub changing_pw: Option<PwChange>,
     pub toast: Option<(String, Instant)>,
+
+    // 文件夹对话框
+    /// 新建文件夹：`Some(名称缓冲)`
+    pub creating_folder: Option<String>,
+    /// 重命名文件夹：`Some((id, 当前名))`
+    pub renaming_folder: Option<(String, String)>,
+    pub deleting_folder: Option<MediaFolder>,
+    /// 「移动到文件夹」对话框的目标条目
+    pub moving: Option<MediaMeta>,
 
     // 查看器（图片）
     pub viewer: Option<Viewer>,
@@ -238,7 +255,9 @@ impl App {
             local_key,
             blocked_until: None,
             metas: Vec::new(),
-            filter: Filter::All,
+            folders: Vec::new(),
+            filter: Filter::Image,
+            open_folder_id: None,
             thumbs: HashMap::new(),
             thumb_pending: HashSet::new(),
             import_progress: None,
@@ -246,6 +265,10 @@ impl App {
             deleting: None,
             changing_pw: None,
             toast: None,
+            creating_folder: None,
+            renaming_folder: None,
+            deleting_folder: None,
+            moving: None,
             viewer: None,
             player: None,
             unfocused_since: None,
@@ -291,6 +314,8 @@ impl App {
             }
         }
         self.metas.clear();
+        self.folders.clear();
+        self.open_folder_id = None;
         self.thumbs.clear();
         self.thumb_pending.clear();
         self.viewer = None;
@@ -298,6 +323,10 @@ impl App {
         self.player = None;
         self.renaming = None;
         self.deleting = None;
+        self.creating_folder = None;
+        self.renaming_folder = None;
+        self.deleting_folder = None;
+        self.moving = None;
         // 对话框里存着明文密码，锁定时必须一起清掉
         self.changing_pw = None;
         self.pw.clear();
@@ -356,9 +385,9 @@ impl App {
         };
         let mut key = [0u8; tg_core::KEY_LEN];
         key.copy_from_slice(&dek);
-        let metas = match repo.lock() {
+        let lib = match repo.lock() {
             Ok(mut guard) => match guard.unlock_with_dek(key) {
-                Ok(()) => guard.list().to_vec(),
+                Ok(()) => jobs::snapshot(&guard),
                 Err(_) => {
                     drop(guard);
                     let _ = tg_core::clear_local_key(&self.root);
@@ -372,7 +401,8 @@ impl App {
             Err(_) => return false,
         };
 
-        self.metas = metas;
+        self.metas = lib.metas;
+        self.folders = lib.folders;
         self.screen = Screen::Gallery;
         self.notify("已用本机凭据打开");
         self.update_tray_tip();
@@ -440,8 +470,8 @@ impl App {
             };
             match guard.unlock(&password) {
                 Ok(()) => {
-                    let metas = jobs::snapshot(&guard);
-                    let _ = tx.send(Job::Unlocked(metas));
+                    let lib = jobs::snapshot(&guard);
+                    let _ = tx.send(Job::Unlocked(lib));
                 }
                 Err(e) => {
                     let _ = tx.send(Job::Failed(e.to_string()));
@@ -462,8 +492,8 @@ impl App {
 
         jobs::spawn(ctx, move || match Repository::init(&root, &password) {
             Ok(repo) => {
-                let metas = jobs::snapshot(&repo);
-                let _ = tx.send(Job::Ready(Arc::new(Mutex::new(repo)), metas));
+                let lib = jobs::snapshot(&repo);
+                let _ = tx.send(Job::Ready(Arc::new(Mutex::new(repo)), lib));
             }
             Err(e) => {
                 let _ = tx.send(Job::Failed(e.to_string()));
@@ -615,9 +645,139 @@ impl App {
         });
     }
 
-    /// 播放列表：同一类型的全部条目，按列表顺序。上下曲就在这里面走。
+    /// 当前浏览范围里的条目：当前分类 + 当前文件夹（或未归类）。
+    pub fn browse_items(&self) -> Vec<MediaMeta> {
+        self.metas
+            .iter()
+            .filter(|m| self.filter.accepts(m.kind))
+            .filter(|m| match &self.open_folder_id {
+                Some(fid) => m.folder_id.as_deref() == Some(fid.as_str()),
+                None => m.folder_id.is_none(),
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// 当前分类下的文件夹。
+    pub fn folders_of_kind(&self) -> Vec<MediaFolder> {
+        let kind = self.filter.to_kind();
+        self.folders.iter().filter(|f| f.kind == kind).cloned().collect()
+    }
+
+    /// 播放列表：当前浏览范围内、同一条目的类型。上下曲就在这里面走。
     pub fn playlist_of(&self, kind: MediaKind) -> Vec<MediaMeta> {
-        self.metas.iter().filter(|m| m.kind == kind).cloned().collect()
+        self.browse_items()
+            .into_iter()
+            .filter(|m| m.kind == kind)
+            .collect()
+    }
+
+    /// 切换分类 tab 时退回文件夹根层，避免停留在另一类型的文件夹里。
+    pub fn set_filter(&mut self, f: Filter) {
+        if self.filter != f {
+            self.filter = f;
+            self.open_folder_id = None;
+        }
+    }
+
+    /// 在当前分类下新建文件夹。`name` 为空则不动作。
+    pub fn create_folder(&mut self, name: String) {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            self.notify("文件夹名称不能为空");
+            return;
+        }
+        let Some(repo) = self.repo.clone() else { return };
+        let kind = self.filter.to_kind();
+        let outcome = match repo.lock() {
+            Ok(mut g) => {
+                let r = g.create_folder(&trimmed, kind);
+                self.folders = g.list_folders().to_vec();
+                r
+            }
+            Err(_) => {
+                self.notify("内部锁异常");
+                return;
+            }
+        };
+        match outcome {
+            Ok(folder) => self.notify(format!("已新建文件夹「{}」", folder.name)),
+            Err(e) => self.notify(e.to_string()),
+        }
+    }
+
+    pub fn rename_folder(&mut self, id: String, name: String) {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            self.notify("文件夹名称不能为空");
+            return;
+        }
+        let Some(repo) = self.repo.clone() else { return };
+        let outcome = match repo.lock() {
+            Ok(mut g) => {
+                let r = g.rename_folder(&id, &trimmed);
+                self.folders = g.list_folders().to_vec();
+                r
+            }
+            Err(_) => {
+                self.notify("内部锁异常");
+                return;
+            }
+        };
+        match outcome {
+            Ok(()) => self.notify("已重命名文件夹"),
+            Err(e) => self.notify(e.to_string()),
+        }
+    }
+
+    /// 删除文件夹：里面的条目退回「未归类」，不删媒体本体。
+    pub fn delete_folder(&mut self, id: String) {
+        let Some(repo) = self.repo.clone() else { return };
+        let outcome = match repo.lock() {
+            Ok(mut g) => {
+                let r = g.delete_folder(&id);
+                self.folders = g.list_folders().to_vec();
+                self.metas = g.list().to_vec();
+                r
+            }
+            Err(_) => {
+                self.notify("内部锁异常");
+                return;
+            }
+        };
+        match outcome {
+            Ok(()) => {
+                if self.open_folder_id.as_deref() == Some(id.as_str()) {
+                    self.open_folder_id = None;
+                }
+                self.notify("已删除文件夹，内容退回未归类");
+            }
+            Err(e) => self.notify(e.to_string()),
+        }
+    }
+
+    pub fn move_to_folder(&mut self, media_id: String, folder_id: Option<String>) {
+        let Some(repo) = self.repo.clone() else { return };
+        let target = folder_id.as_deref();
+        let outcome = match repo.lock() {
+            Ok(mut g) => {
+                let r = g.move_to_folder(&media_id, target);
+                self.metas = g.list().to_vec();
+                r
+            }
+            Err(_) => {
+                self.notify("内部锁异常");
+                return;
+            }
+        };
+        match outcome {
+            Ok(()) => self.notify(if target.is_some() {
+                "已移入文件夹"
+            } else {
+                "已移出文件夹"
+            }),
+            Err(e) => self.notify(e.to_string()),
+        }
     }
 
     /// 上一个 / 下一个。找不到就原地不动。
@@ -676,6 +836,8 @@ impl App {
             Some(r) => r.clone(),
             None => return,
         };
+        // 在文件夹里点导入就直接归档进去
+        let folder_id = self.open_folder_id.clone();
         self.import_progress = Some((0, paths.len()));
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -688,6 +850,7 @@ impl App {
             let ctx2 = ctx.clone();
             let result = guard.import_media(
                 &paths,
+                folder_id.as_deref(),
                 |path| media::probe(path, MediaKind::from_name(&path.to_string_lossy())),
                 |done, total, meta| {
                 let _ = tx2.send(Job::Progress {
@@ -698,15 +861,15 @@ impl App {
                 ctx2.request_repaint();
                 },
             );
-            let metas = guard.list().to_vec();
+            let lib = jobs::snapshot(&guard);
             match result {
                 Ok(outcome) => {
                     let _ = tx.send(Job::Imported(outcome));
-                    let _ = tx.send(Job::Refreshed(metas));
+                    let _ = tx.send(Job::Refreshed(lib));
                 }
                 Err(e) => {
                     let _ = tx.send(Job::Failed(e.to_string()));
-                    let _ = tx.send(Job::Refreshed(metas));
+                    let _ = tx.send(Job::Refreshed(lib));
                 }
             }
         });
@@ -723,14 +886,14 @@ impl App {
             let result = match repo.lock() {
                 Ok(mut g) => {
                     let r = g.delete(&id);
-                    let metas = g.list().to_vec();
-                    r.map(|_| metas)
+                    let lib = jobs::snapshot(&g);
+                    r.map(|_| lib)
                 }
                 Err(_) => return,
             };
             match result {
-                Ok(metas) => {
-                    let _ = tx.send(Job::Refreshed(metas));
+                Ok(lib) => {
+                    let _ = tx.send(Job::Refreshed(lib));
                 }
                 Err(e) => {
                     let _ = tx.send(Job::Failed(e.to_string()));
@@ -750,14 +913,14 @@ impl App {
             let result = match repo.lock() {
                 Ok(mut g) => {
                     let r = g.rename(&id, &name);
-                    let metas = g.list().to_vec();
-                    r.map(|_| metas)
+                    let lib = jobs::snapshot(&g);
+                    r.map(|_| lib)
                 }
                 Err(_) => return,
             };
             match result {
-                Ok(metas) => {
-                    let _ = tx.send(Job::Refreshed(metas));
+                Ok(lib) => {
+                    let _ = tx.send(Job::Refreshed(lib));
                 }
                 Err(e) => {
                     let _ = tx.send(Job::Failed(e.to_string()));
@@ -888,18 +1051,21 @@ impl App {
                     self.import_progress = None;
                     self.notify(outcome.summary());
                 }
-                Job::Refreshed(metas) => {
-                    let alive: HashSet<String> = metas.iter().map(|m| m.id.clone()).collect();
-                    self.metas = metas;
+                Job::Refreshed(lib) => {
+                    let alive: HashSet<String> = lib.metas.iter().map(|m| m.id.clone()).collect();
+                    self.metas = lib.metas;
+                    self.folders = lib.folders;
                     self.thumbs.retain(|id, _| alive.contains(id));
                 }
-                Job::Unlocked(metas) => {
+                Job::Unlocked(lib) => {
                     self.busy = false;
                     self.fails = 0;
                     self.blocked_until = None;
                     self.pw.clear();
                     self.auth_error = None;
-                    self.metas = metas;
+                    self.metas = lib.metas;
+                    self.folders = lib.folders;
+                    self.open_folder_id = None;
                     self.screen = Screen::Gallery;
                     // 勾了「在这台电脑上免密打开」就顺手把 DEK 再包一份存下
                     if self.remember_me {
@@ -910,12 +1076,13 @@ impl App {
                     }
                     self.update_tray_tip();
                 }
-                Job::Ready(repo, metas) => {
+                Job::Ready(repo, lib) => {
                     self.busy = false;
                     self.pw1.clear();
                     self.pw2.clear();
                     self.auth_error = None;
-                    self.metas = metas;
+                    self.metas = lib.metas;
+                    self.folders = lib.folders;
                     self.repo = Some(repo);
                     self.screen = Screen::Gallery;
                     if self.remember_me {

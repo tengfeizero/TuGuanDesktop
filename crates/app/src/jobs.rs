@@ -2,7 +2,14 @@
 
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use tg_core::{BlockReader, Decoded, ImportOutcome, MediaMeta, Repository};
+use tg_core::{BlockReader, Decoded, ImportOutcome, MediaFolder, MediaMeta, Repository};
+
+/// 解锁后的图库快照：条目 + 文件夹，一次跨线程搬过去。
+#[derive(Clone, Default)]
+pub struct Library {
+    pub metas: Vec<MediaMeta>,
+    pub folders: Vec<MediaFolder>,
+}
 
 pub enum Job {
     /// 缩略图解码完成
@@ -26,11 +33,11 @@ pub enum Job {
     /// 导入结束
     Imported(ImportOutcome),
     /// 解锁成功，附带图库列表
-    Unlocked(Vec<MediaMeta>),
+    Unlocked(Library),
     /// 首次初始化完成：把建好的（已解锁）仓库交回主线程
-    Ready(Arc<Mutex<Repository>>, Vec<MediaMeta>),
-    /// 列表发生了变化（删除、改名后）
-    Refreshed(Vec<MediaMeta>),
+    Ready(Arc<Mutex<Repository>>, Library),
+    /// 列表发生了变化（删除、改名、文件夹调整后）
+    Refreshed(Library),
     /// 任何后台动作的失败信息
     Failed(String),
     /// 一条普通提示（例如「已导出」）
@@ -57,7 +64,10 @@ where
         .ok();
 }
 
-/// 让仓库的 `list()` 变成可跨线程传递的快照。
-pub fn snapshot(repo: &Repository) -> Vec<MediaMeta> {
-    repo.list().to_vec()
+/// 让仓库的列表与文件夹变成可跨线程传递的快照。
+pub fn snapshot(repo: &Repository) -> Library {
+    Library {
+        metas: repo.list().to_vec(),
+        folders: repo.list_folders().to_vec(),
+    }
 }

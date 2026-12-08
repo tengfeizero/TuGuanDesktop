@@ -50,6 +50,18 @@ impl MediaKind {
     }
 }
 
+/// 文件夹：同一类型（图片 / 音频 / 视频）下的虚拟归类。
+/// 只改元数据里的归属关系，媒体本体文件不动。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MediaFolder {
+    pub id: String,
+    pub name: String,
+    pub kind: MediaKind,
+    /// 创建时间，Unix 毫秒
+    #[serde(default)]
+    pub created_at: i64,
+}
+
 /// 一条媒体记录。元数据整体加密存放，锁定状态下连文件名都读不到。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MediaMeta {
@@ -68,6 +80,9 @@ pub struct MediaMeta {
     /// 音视频时长（毫秒）。图片为 0。
     #[serde(default)]
     pub duration_ms: u64,
+    /// 所属文件夹。空表示还在「未归类」里等整理。
+    #[serde(default)]
+    pub folder_id: Option<String>,
 }
 
 /// 兼容旧名字，界面里还没改完的地方继续用。

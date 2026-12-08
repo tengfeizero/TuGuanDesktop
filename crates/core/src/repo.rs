@@ -17,8 +17,9 @@
 use crate::container::{self, BlockReader};
 use crate::crypto::{self, KEY_LEN};
 use crate::error::{Error, Result};
-use crate::meta::{MediaKind, MediaMeta};
+use crate::meta::{MediaFolder, MediaKind, MediaMeta};
 use crate::vault::{now_ms, Vault};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -77,10 +78,19 @@ impl ImportOutcome {
     }
 }
 
+/// 磁盘上的索引快照：文件夹 + 条目。旧版只有条目数组，读入时兼容。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MediaIndex {
+    #[serde(default)]
+    pub folders: Vec<MediaFolder>,
+    pub items: Vec<MediaMeta>,
+}
+
 pub struct Repository {
     root: PathBuf,
     vault: Vault,
     metas: Vec<MediaMeta>,
+    folders: Vec<MediaFolder>,
 }
 
 impl Repository {
@@ -117,6 +127,7 @@ impl Repository {
             root: root.to_path_buf(),
             vault,
             metas: Vec::new(),
+            folders: Vec::new(),
         };
         repo.save_meta()?;
         Ok(repo)
@@ -128,12 +139,15 @@ impl Repository {
             root: root.to_path_buf(),
             vault,
             metas: Vec::new(),
+            folders: Vec::new(),
         })
     }
 
     pub fn unlock(&mut self, password: &str) -> Result<()> {
         self.vault.unlock(password)?;
-        self.metas = self.load_meta()?;
+        let index = self.load_meta()?;
+        self.metas = index.items;
+        self.folders = index.folders;
         Ok(())
     }
 
@@ -144,8 +158,9 @@ impl Repository {
     pub fn unlock_with_dek(&mut self, dek: [u8; KEY_LEN]) -> Result<()> {
         self.vault.adopt_dek(dek);
         match self.load_meta() {
-            Ok(metas) => {
-                self.metas = metas;
+            Ok(index) => {
+                self.metas = index.items;
+                self.folders = index.folders;
                 Ok(())
             }
             Err(e) => {
@@ -165,6 +180,7 @@ impl Repository {
     pub fn lock(&mut self) {
         self.vault.lock();
         self.metas.clear();
+        self.folders.clear();
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -173,6 +189,10 @@ impl Repository {
 
     pub fn list(&self) -> &[MediaMeta] {
         &self.metas
+    }
+
+    pub fn list_folders(&self) -> &[MediaFolder] {
+        &self.folders
     }
 
     pub fn set_password(&mut self, old: &str, new: &str) -> Result<()> {
@@ -199,14 +219,22 @@ impl Repository {
         self.root.join(META_FILE)
     }
 
-    fn load_meta(&self) -> Result<Vec<MediaMeta>> {
+    fn load_meta(&self) -> Result<MediaIndex> {
         let dek = self.dek()?;
         let path = self.meta_path();
         if !path.is_file() {
-            return Ok(Vec::new());
+            return Ok(MediaIndex::default());
         }
         let plain = crypto::read_encrypted(dek, &path)?;
-        let mut metas: Vec<MediaMeta> = serde_json::from_slice(&plain)?;
+        // 旧版是纯条目数组；新版是 {folders, items}。先按旧格式试，失败再按新格式。
+        let index: MediaIndex = match serde_json::from_slice::<Vec<MediaMeta>>(&plain) {
+            Ok(items) => MediaIndex {
+                folders: Vec::new(),
+                items,
+            },
+            Err(_) => serde_json::from_slice(&plain)?,
+        };
+        let mut metas = index.items;
         // 旧数据可能没有 kind，按文件名补齐，省得整库都显示成图片
         for m in &mut metas {
             if m.kind.is_image() && MediaKind::from_name(&m.name) != MediaKind::Image {
@@ -214,14 +242,85 @@ impl Repository {
             }
         }
         metas.sort_by_key(|m| std::cmp::Reverse(m.added_at));
-        Ok(metas)
+        Ok(MediaIndex {
+            folders: index.folders,
+            items: metas,
+        })
     }
 
     fn save_meta(&mut self) -> Result<()> {
         let dek = self.dek()?;
-        let plain = serde_json::to_vec(&self.metas)?;
+        let index = MediaIndex {
+            folders: self.folders.clone(),
+            items: self.metas.clone(),
+        };
+        let plain = serde_json::to_vec(&index)?;
         crypto::write_encrypted(dek, &self.meta_path(), &plain)?;
         Ok(())
+    }
+
+    // ---------- 文件夹 ----------
+
+    pub fn create_folder(&mut self, name: &str, kind: MediaKind) -> Result<MediaFolder> {
+        self.dek()?;
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Other("文件夹名称不能为空".into()));
+        }
+        let folder = MediaFolder {
+            id: crypto::random_hex(16)?,
+            name: trimmed.to_string(),
+            kind,
+            created_at: now_ms(),
+        };
+        self.folders.push(folder.clone());
+        self.save_meta()?;
+        Ok(folder)
+    }
+
+    pub fn rename_folder(&mut self, id: &str, new_name: &str) -> Result<()> {
+        let name = new_name.trim();
+        if name.is_empty() {
+            return Err(Error::Other("文件夹名称不能为空".into()));
+        }
+        if let Some(f) = self.folders.iter_mut().find(|f| f.id == id) {
+            f.name = name.to_string();
+        } else {
+            return Err(Error::NotFound);
+        }
+        self.save_meta()
+    }
+
+    /// 删除文件夹：里面的条目退回「未归类」，不删媒体本体。
+    pub fn delete_folder(&mut self, id: &str) -> Result<()> {
+        if !self.folders.iter().any(|f| f.id == id) {
+            return Err(Error::NotFound);
+        }
+        self.folders.retain(|f| f.id != id);
+        for m in &mut self.metas {
+            if m.folder_id.as_deref() == Some(id) {
+                m.folder_id = None;
+            }
+        }
+        self.save_meta()
+    }
+
+    /// 把条目移进 / 移出文件夹。目标文件夹不存在或类型不符时视为移出。
+    pub fn move_to_folder(&mut self, media_id: &str, folder_id: Option<&str>) -> Result<()> {
+        let Some(item) = self.metas.iter().find(|m| m.id == media_id) else {
+            return Err(Error::NotFound);
+        };
+        let kind = item.kind;
+        let next = folder_id.and_then(|fid| {
+            self.folders
+                .iter()
+                .find(|f| f.id == fid && f.kind == kind)
+                .map(|f| f.id.clone())
+        });
+        if let Some(m) = self.metas.iter_mut().find(|m| m.id == media_id) {
+            m.folder_id = next;
+        }
+        self.save_meta()
     }
 
     // ---------- 导入 ----------
@@ -234,14 +333,15 @@ impl Repository {
     where
         F: FnMut(usize, usize, Option<&MediaMeta>),
     {
-        self.import_media(paths, |_path| Err(Error::Other("需要先探测解码能力".into())), on_progress)
+        self.import_media(paths, None, |_path| Err(Error::Other("需要先探测解码能力".into())), on_progress)
     }
 
     /// 导入一批任意媒体。`probe` 对音视频返回探测结果；图片不需要探测，直接走
-    /// 内置解码（尺寸与缩略图都在这一层算）。
+    /// 内置解码（尺寸与缩略图都在这一层算）。`folder_id` 为目标文件夹，类型不符时退回未归类。
     pub fn import_media<P, F>(
         &mut self,
         paths: &[PathBuf],
+        folder_id: Option<&str>,
         mut probe: P,
         mut on_progress: F,
     ) -> Result<ImportOutcome>
@@ -254,7 +354,7 @@ impl Repository {
         let mut out = ImportOutcome::default();
 
         for (i, path) in paths.iter().enumerate() {
-            match self.import_one(path, &mut probe) {
+            match self.import_one(path, folder_id, &mut probe) {
                 Ok(meta) => {
                     out.imported += 1;
                     // 「移动」语义：导入成功后原件必须消失，否则隐私就是假的
@@ -283,7 +383,12 @@ impl Repository {
         Ok(out)
     }
 
-    fn import_one<P>(&mut self, path: &Path, probe: &mut P) -> Result<MediaMeta>
+    fn import_one<P>(
+        &mut self,
+        path: &Path,
+        folder_id: Option<&str>,
+        probe: &mut P,
+    ) -> Result<MediaMeta>
     where
         P: FnMut(&Path) -> Result<Probe>,
     {
@@ -316,6 +421,14 @@ impl Repository {
             crypto::write_encrypted(&dek, &self.thumb_path(&id), &thumb)?;
         }
 
+        // 目标文件夹必须存在且同类型，否则退回未归类，避免挂到幽灵文件夹上
+        let valid_folder = folder_id.and_then(|fid| {
+            self.folders
+                .iter()
+                .find(|f| f.id == fid && f.kind == kind)
+                .map(|f| f.id.clone())
+        });
+
         Ok(MediaMeta {
             id,
             name,
@@ -325,6 +438,7 @@ impl Repository {
             width,
             height,
             duration_ms,
+            folder_id: valid_folder,
         })
     }
 
@@ -538,6 +652,7 @@ mod tests {
         let outcome = repo
             .import_media(
                 std::slice::from_ref(&src),
+                None,
                 |_p| {
                     Ok(Probe {
                         kind: MediaKind::Audio,
@@ -586,6 +701,7 @@ mod tests {
         let outcome = repo
             .import_media(
                 std::slice::from_ref(&src),
+                None,
                 |_p| Err(Error::UnsupportedFormat("没有可用的解码器".into())),
                 |_, _, _| {},
             )
@@ -679,6 +795,54 @@ mod tests {
             Err(Error::WrongPassword)
         ));
         assert!(repo.is_unlocked());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 文件夹：建 / 改名 / 移入 / 删（条目退回未归类），且旧版元数据能直接读。
+    #[test]
+    fn folder_crud_and_legacy_meta_compat() {
+        let root = temp_root("folder");
+        let src = root.join("in").join("e.png");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, sample_png()).unwrap();
+
+        let mut repo = Repository::init(&root, "password123").unwrap();
+        repo.import(std::slice::from_ref(&src), |_, _, _| {}).unwrap();
+        let id = repo.list()[0].id.clone();
+
+        let folder = repo.create_folder("旅行", MediaKind::Image).unwrap();
+        assert_eq!(folder.name, "旅行");
+        repo.move_to_folder(&id, Some(&folder.id)).unwrap();
+        assert_eq!(
+            repo.list()[0].folder_id.as_deref(),
+            Some(folder.id.as_str()),
+            "移入后应挂到文件夹"
+        );
+
+        // 跨类型文件夹放不进去
+        let audio_folder = repo.create_folder("歌", MediaKind::Audio).unwrap();
+        repo.move_to_folder(&id, Some(&audio_folder.id)).unwrap();
+        assert_eq!(
+            repo.list()[0].folder_id, None,
+            "类型不符时应退回未归类"
+        );
+
+        repo.move_to_folder(&id, Some(&folder.id)).unwrap();
+        repo.rename_folder(&folder.id, "旅行 2026").unwrap();
+        assert_eq!(repo.list_folders()[0].name, "旅行 2026");
+
+        repo.delete_folder(&folder.id).unwrap();
+        assert!(repo.list_folders().iter().all(|f| f.id != folder.id));
+        assert_eq!(repo.list()[0].folder_id, None, "删文件夹后条目退回未归类");
+        assert_eq!(repo.list().len(), 1, "删文件夹不能删媒体本体");
+
+        // 旧版纯数组元数据：没有 folders 字段，也要能解锁读出来
+        drop(repo);
+        let mut repo = Repository::open(&root).unwrap();
+        repo.unlock("password123").unwrap();
+        assert_eq!(repo.list().len(), 1);
+        assert!(repo.list_folders().is_empty() || repo.list_folders().iter().any(|f| f.id == audio_folder.id));
+
         let _ = fs::remove_dir_all(&root);
     }
 

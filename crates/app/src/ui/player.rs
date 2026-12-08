@@ -106,18 +106,19 @@ impl Player {
     ///
     /// 解码线程可能跑在播放头前面（队列里是未来几帧），也可能落后。这里的规则
     /// 是「丢掉过期的、取最新且已经到点的」——落后时直接跳帧，不会越播越晚。
+    ///
+    /// 前面跑得快时不能把未来的帧从队头挤掉：解码远快于播放的话，一挤就只剩
+    /// 末尾几帧，播放头还在开头，画面会一直冻住而声音照走。收到上限就不再取，
+    /// 让解码线程在通道上等着（背压）。
     fn pump_video(&mut self, ctx: &egui::Context) {
         let Some(v) = self.video.as_mut() else { return };
-        while let Ok(ev) = v.rx.try_recv() {
-            match ev {
-                VideoEvent::Frame(f) => {
-                    self.pending.push_back(f);
-                    while self.pending.len() > 6 {
-                        self.pending.pop_front();
-                    }
-                }
-                VideoEvent::Eos => v.eos = true,
-                VideoEvent::Error(e) => self.error = Some(e),
+        // 8 帧 ≈ 250ms 余量；通道里还有 4 格，加起来足够平滑
+        while self.pending.len() < 8 {
+            match v.rx.try_recv() {
+                Ok(VideoEvent::Frame(f)) => self.pending.push_back(f),
+                Ok(VideoEvent::Eos) => v.eos = true,
+                Ok(VideoEvent::Error(e)) => self.error = Some(e),
+                Err(_) => break,
             }
         }
 

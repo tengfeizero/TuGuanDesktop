@@ -84,7 +84,13 @@ impl Viewer {
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
-    let ids: Vec<String> = app.metas.iter().map(|m| m.id.clone()).collect();
+    // 上一张 / 下一张只在当前浏览范围（分类 + 文件夹）里走
+    let ids: Vec<String> = app
+        .browse_items()
+        .into_iter()
+        .filter(|m| m.kind.is_image())
+        .map(|m| m.id)
+        .collect();
     let mut close = false;
     let mut switch: Option<String> = None;
 
@@ -134,7 +140,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     if let Some(id) = switch {
-        if let Some(meta) = app.metas.iter().find(|m| m.id == id).cloned() {
+        if let Some(meta) = app.browse_items().into_iter().find(|m| m.id == id) {
             if let Some(v) = &mut app.viewer {
                 v.id = meta.id.clone();
                 v.name = meta.name.clone();
